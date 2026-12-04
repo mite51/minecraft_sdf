@@ -1,0 +1,6 @@
+build/
+world.sdf
+imgui.ini
+*.obj
+*.user
+.vs/

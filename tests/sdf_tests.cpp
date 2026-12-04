@@ -1,0 +1,249 @@
+#include "sdf_editor.h"
+#include "sdf_scenes.h"
+#include "sdf_world.h"
+#include "sdf/SDFEval.cuh"
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <iostream>
+#include <vector>
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); \
+        return 1; \
+    } \
+} while (0)
+
+int main() {
+    std::puts("=== MineCraftSDF Tests ===");
+
+    // 1. Unified Terrain + Ordered CSG (carve hillside, then add stone pillar inside the cavity!)
+    {
+        SDFLandscape land;
+        float floorH = std::floor(terrainHeight(16.0f, -300.0f));
+        SDFState st;
+        // Cut a 4x4x4 cavity into hillside
+        SDFPrimitive cut = makeDefaultSDF(SDF_BOX, {16.0f, floorH + 0.5f, -300.0f}, STONE, SDF_SUBTRACT);
+        cut.id = 1;
+        cut.params[0] = 2.0f; cut.params[1] = 2.0f; cut.params[2] = 2.0f;
+        computePrimitiveAABB(cut);
+        st.primitives.push_back(cut);
+
+        // Add a solid pillar INSIDE the carved cavity (order-preserving CSG must keep this pillar solid!)
+        SDFPrimitive pillar = makeDefaultSDF(SDF_CYLINDER, {16.0f, floorH + 0.5f, -300.0f}, ASHLAR, SDF_UNION);
+        pillar.id = 2;
+        pillar.params[0] = 1.5f; pillar.params[1] = 0.6f;
+        computePrimitiveAABB(pillar);
+        st.primitives.push_back(pillar);
+
+        land.setState(std::move(st));
+
+        // Raymarch from inside the carved courtyard toward the pillar inside the carved hillside cavity
+        Vec3 rayStart = {16.0f, floorH + 1.0f, -298.2f};
+        SDFPick hitPillar = land.pick(rayStart, {0, 0, -1}, 12.0f, false);
+        std::printf("  Test1 pick pillar: hit=%d pos=(%.2f,%.2f,%.2f) primId=%d mat=%d\n",
+                    (int)hitPillar.hit, hitPillar.position.x, hitPillar.position.y, hitPillar.position.z,
+                    hitPillar.primId, (int)hitPillar.material);
+        CHECK(hitPillar.hit, "Ray should hit pillar inside carved hillside cavity");
+        CHECK(hitPillar.primId == 2, "Pillar inside carved cavity must survive order-preserving CSG");
+        CHECK(hitPillar.material == ASHLAR, "Pillar material should be ASHLAR");
+
+        // Raymarch with selectCut=true aiming slightly left of pillar from outside the cutter opening
+        SDFPick hitCutter = land.pick({14.8f, floorH + 2.8f, -296.0f}, normalize({0, -0.55f, -1.0f}), 12.0f, true);
+        std::printf("  Test1 pick cutter: hit=%d pos=(%.2f,%.2f,%.2f) primId=%d cutterId=%d\n",
+                    (int)hitCutter.hit, hitCutter.position.x, hitCutter.position.y, hitCutter.position.z,
+                    hitCutter.primId, hitCutter.cutterId);
+        CHECK(hitCutter.hit && hitCutter.cutterId == 1, "Build-mode pick should detect subtracted cutter opening");
+        std::puts("  [PASS] Order-preserving terrain carving + interior solid + cutter picking");
+    }
+
+    // 2. CUDA ChunkSDFEngine GPU Extraction + Adaptive Refinement + Zero Topology Errors + Chunk Clip Bounds
+    {
+        SDFLandscape land;
+        float floorH = std::floor(terrainHeight(16.0f, -300.0f));
+        land.setState(createShowcaseScene(floorH));
+
+        // Generate chunks around workshop (x=16, z=-300 => chunks (0,-19) and (1,-19))
+        for (int cz = -20; cz <= -18; ++cz)
+            for (int cx = -1; cx <= 2; ++cx)
+                land.terrain.generate(cx, cz);
+
+        Chunk* c = land.terrain.find(1, -19);
+        CHECK(c != nullptr, "Workshop chunk (1,-19) should exist");
+        CHECK(land.isSDFChunk(1, -19), "Workshop chunk (1,-19) must be promoted to SDF mode");
+
+        std::vector<Vertex> verts;
+        std::vector<uint32_t> indices;
+        land.mesh(*c, verts, indices, true);
+
+        const auto& m = land.engine.lastMetrics();
+        const auto& tm = land.engine.lastTimings();
+        std::printf("  Workshop chunk (1,-19): %zu tris exported (meshTris=%d, verts=%d, activeBlocks=%d), GPU %.2f ms, MaxErr=%.4f blk, RMS=%.4f blk, TopoErr=%d\n",
+                    indices.size() / 3, m.numTris, m.numVerts, m.activeBlocks, tm.totalMs, m.maxSdfError, m.rmsSdfError, m.integrityErrors);
+
+        CHECK(m.activeBlocks > 0, "Workshop SDF chunk must have active surface macro-blocks");
+        CHECK(m.numTris >= 500, "CUDA SDFRefine must generate >= 500 triangles for workshop chunk");
+        CHECK(verts.size() >= 1500, "Workshop SDF chunk should produce non-trivial triangle mesh");
+        CHECK(indices.size() % 3 == 0, "Indices must be triangle multiples");
+        CHECK(m.integrityErrors == 0, "Adaptive SDF mesh must have 0 topology integrity errors");
+        CHECK(m.rmsSdfError < 0.02f, "RMS SDF error must be tight (< 0.02 blocks)");
+
+        // Verify all SDF chunk-local vertices are cleanly clipped to [-0.03, 16.03]
+        // (rounded foliage puffs on border cells may naturally overhang by up to ~0.30 blocks)
+        for (const Vertex& v : verts) {
+            float margin = (v.layers[0] == TEX_LEAVES) ? 0.35f : 0.03f;
+            CHECK(v.pos[0] >= -margin && v.pos[0] <= 16.0f + margin, "Vertex X clipped within chunk seam bounds");
+            CHECK(v.pos[2] >= -margin && v.pos[2] <= 16.0f + margin, "Vertex Z clipped within chunk seam bounds");
+        }
+        auto objPath = (std::filesystem::temp_directory_path() / "minecraftsdf_test_chunk.obj").string();
+        CHECK(land.engine.exportLastMeshOBJ(objPath), "exportLastMeshOBJ should succeed");
+        std::filesystem::remove(objPath);
+        std::puts("  [PASS] CUDA SDFRefine chunk extraction, accuracy, topology integrity, watertight clip, and OBJ export");
+    }
+
+    // 3. Stage 3.5 Flexi-GN Polish on Watchtower Chunk
+    {
+        SDFLandscape land;
+        float floorH = std::floor(terrainHeight(16.0f, -300.0f));
+        land.setState(createShowcaseScene(floorH));
+        land.refineParams.useFlexiAdamPolish = true;
+        land.refineParams.polishSteps = 10;
+
+        for (int cz = -22; cz <= -20; ++cz)
+            for (int cx = -2; cx <= 0; ++cx)
+                land.terrain.generate(cx, cz);
+
+        Chunk* tc = land.terrain.find(-1, -21);
+        CHECK(tc != nullptr && land.isSDFChunk(-1, -21), "Watchtower chunk (-1,-21) should be SDF chunk");
+        std::vector<Vertex> verts;
+        std::vector<uint32_t> indices;
+        land.mesh(*tc, verts, indices, true);
+
+        const auto& m = land.engine.lastMetrics();
+        const auto& tm = land.engine.lastTimings();
+        std::printf("  Watchtower chunk (-1,-21) w/ Polish: %zu tris, GPU %.2f ms (polish %.2f ms), RMS=%.4f, TopoErr=%d\n",
+                    indices.size() / 3, tm.totalMs, tm.polishMs, m.rmsSdfError, m.integrityErrors);
+        CHECK(verts.size() >= 300, "Watchtower chunk should have geometry");
+        CHECK(m.integrityErrors == 0, "Watchtower mesh topology must remain intact after polish");
+        std::puts("  [PASS] Watchtower + Stage 3.5 Flexi-GN Polish");
+    }
+
+    // 4. Save / Load round-trip
+    {
+        float floorH = std::floor(terrainHeight(16.0f, -300.0f));
+        SDFState orig = createShowcaseScene(floorH);
+        orig.terrainPaint[{12, -295}] = Finish::Snow;
+        orig.voxelEdits.push_back({10, (int)floorH, -295, AIR});
+
+        auto tmpPath = std::filesystem::temp_directory_path() / "minecraftsdf_test_roundtrip.sdf";
+        CHECK(saveSDFState(orig, tmpPath), "saveSDFState must succeed");
+
+        SDFState loaded;
+        CHECK(loadSDFState(loaded, tmpPath), "loadSDFState must succeed");
+        CHECK(loaded.primitives.size() == orig.primitives.size(), "Primitive count matches after load");
+        CHECK(loaded.terrainPaint.size() == orig.terrainPaint.size(), "Terrain paint count matches after load");
+        CHECK(loaded.voxelEdits.size() == orig.voxelEdits.size(), "Voxel edit count matches after load");
+        std::filesystem::remove(tmpPath);
+        std::puts("  [PASS] world.sdf save/load round-trip");
+    }
+
+    // 5. Ordinary (non-SDF) CPU Terrain Chunk Mesher + Deep Digging (5 blocks straight down!)
+    {
+        SDFLandscape land;
+        for (int cz = -1; cz <= 1; ++cz)
+            for (int cx = -1; cx <= 1; ++cx)
+                land.terrain.generate(cx, cz);
+        Chunk* c = land.terrain.find(0, 0);
+        CHECK(!land.isSDFChunk(0, 0), "Untouched chunk (0,0) should use fast CPU TerrainMesh");
+        std::vector<Vertex> verts;
+        std::vector<uint32_t> indices;
+        land.mesh(*c, verts, indices);
+        CHECK(verts.size() >= 512 && indices.size() >= 1536, "CPU terrain chunk should produce heightmap triangles");
+
+        // Dig 5 blocks straight down at (8, z=8) on an ordinary chunk
+        int prevY = 999;
+        for (int d = 0; d < 5; ++d) {
+            SDFPick p = land.pick({8.5f, 95.0f, 8.5f}, {0, -1, 0}, 80.0f, false);
+            CHECK(p.hit, "Downward pick should hit terrain floor");
+            CHECK(p.cellY < prevY, "Each consecutive mine on ordinary chunk must dig deeper");
+            prevY = p.cellY;
+            land.setVoxelEdit(p.cellX, p.cellY, p.cellZ, AIR);
+        }
+        std::puts("  [PASS] Ordinary terrain mesher + 5-block deep digging");
+    }
+
+    // 6. Deep digging in SDF chunk + Mining blocks out of Watchtower + Placing blocks inside carved Home courtyard
+    {
+        SDFLandscape land;
+        float floorH = std::floor(terrainHeight(16.0f, -300.0f));
+        land.setState(createShowcaseScene(floorH));
+        for (int cz = -22; cz <= -18; ++cz)
+            for (int cx = -2; cx <= 2; ++cx)
+                land.terrain.generate(cx, cz);
+
+        // 6a. Dig 4 blocks straight down inside an SDF-affected chunk (zero internal membrane stalls!)
+        int prevY = 999;
+        for (int d = 0; d < 4; ++d) {
+            SDFPick p = land.pick({20.5f, floorH + 15.0f, -296.5f}, {0, -1, 0}, 40.0f, false);
+            CHECK(p.hit, "Downward pick in SDF chunk should hit floor");
+            CHECK(p.cellY < prevY, "Each consecutive mine in SDF chunk must dig strictly deeper");
+            prevY = p.cellY;
+            land.setVoxelEdit(p.cellX, p.cellY, p.cellZ, AIR);
+        }
+
+        // 6b. Mine blocks directly out of the Watchtower's cylindrical ashlar wall (2 clicks punch through the 0.9-blk wall)!
+        float towerY = std::floor(terrainHeight(-12.0f, -331.0f));
+        Vec3 towerRayO{-11.5f, towerY + 5.5f, -324.0f};
+        SDFPick hitWall = land.pick(towerRayO, {0, 0, -1}, 12.0f, false);
+        CHECK(hitWall.hit && hitWall.material == ASHLAR, "Should hit watchtower ashlar wall");
+        float distBefore = length(hitWall.position - towerRayO);
+        land.setVoxelEdit(hitWall.cellX, hitWall.cellY, hitWall.cellZ, AIR);
+        SDFPick after1 = land.pick(towerRayO, {0, 0, -1}, 12.0f, false);
+        CHECK(after1.hit, "First mine should expose deeper wall layer");
+        float distAfter1 = length(after1.position - towerRayO);
+        CHECK(distAfter1 > distBefore + 0.15f, "First mine on watchtower wall must carve inward");
+        land.setVoxelEdit(after1.cellX, after1.cellY, after1.cellZ, AIR);
+        SDFPick after2 = land.pick(towerRayO, {0, 0, -1}, 12.0f, false);
+        float distAfter2 = after2.hit ? length(after2.position - towerRayO) : 99.0f;
+        CHECK(distAfter2 > distBefore + 1.0f, "Second mine on watchtower wall must punch straight through into the interior");
+
+        // 6c. Place a DIRT block inside the home area's carved courtyard (must NOT be eaten by the courtyard cutter!)
+        int px = 16, py = (int)floorH + 1, pz = -298;
+        land.setVoxelEdit(px, py, pz, DIRT);
+        SDFPick hitPlaced = land.pick({16.5f, (float)py + 3.0f, -297.5f}, {0, -1, 0}, 8.0f, false);
+        CHECK(hitPlaced.hit && hitPlaced.material == DIRT && hitPlaced.cellY == py,
+              "Newly placed block inside carved home area must remain solid and unaffected by old cutters");
+
+        std::puts("  [PASS] Deep SDF digging + Watchtower wall mining + Home courtyard block placement");
+    }
+
+    // 7. Ultra-fine Coarse Voxel Size = 0.05 blocks (dynamic GPU buffer scaling)
+    {
+        SDFLandscape land;
+        float floorH = std::floor(terrainHeight(16.0f, -300.0f));
+        land.setState(createShowcaseScene(floorH));
+        land.refineParams.coarseCellSize = 0.05f;
+        land.refineParams.maxRounds = 1;
+        land.refineParams.maxTrisBudget = 800000;
+        for (int cz = -20; cz <= -18; ++cz)
+            for (int cx = 0; cx <= 2; ++cx)
+                land.terrain.generate(cx, cz);
+
+        Chunk* c = land.terrain.find(1, -19);
+        std::vector<Vertex> verts;
+        std::vector<uint32_t> indices;
+        land.mesh(*c, verts, indices, true);
+        const auto& m = land.engine.lastMetrics();
+        const auto& tm = land.engine.lastTimings();
+        std::printf("  Ultra-fine 0.05 blk workshop chunk: %zu tris exported (activeBlocks=%d), GPU %.2f ms, RMS=%.5f blk, TopoErr=%d\n",
+                    indices.size() / 3, m.activeBlocks, tm.totalMs, m.rmsSdfError, m.integrityErrors);
+        CHECK(m.numTris > 100000, "0.05 coarse voxel grid should generate high-density mesh");
+        CHECK(m.integrityErrors == 0, "0.05 ultra-fine mesh must have 0 topology errors");
+        std::puts("  [PASS] Ultra-fine 0.05 coarse voxel size");
+    }
+
+    std::puts("=== All MineCraftSDF tests PASSED! ===");
+    return 0;
+}
