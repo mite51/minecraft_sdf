@@ -4,6 +4,7 @@
 #include "imgui_impl_glfw.h"
 #include "sprites.h"
 #include "blocks.h"
+#include "trees/tree_textures.h"
 #include "texture_mips.h"
 
 #define GLFW_INCLUDE_VULKAN
@@ -367,6 +368,8 @@ void Renderer::createSwapchain() {
     ci.imageExtent = extent_;
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    swapchainReadable_ = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    if (swapchainReadable_) ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT; // screenshots
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.preTransform = caps.currentTransform;
     ci.compositeAlpha = alpha;
@@ -602,15 +605,21 @@ void Renderer::createTextures(const std::vector<uint8_t>& textures, int texSize,
     si.maxLod = (float)(mipLevels - 1);
     check(vkCreateSampler(device_, &si, nullptr, &sampler_), "sampler");
 
-    int materialMips = createTextureArray(loadMaterialTextures(), MATERIAL_SIZE, 2 * TEX_COUNT,
+    std::vector<uint8_t> materials = loadMaterialTextures();
+    int materialMips = createTextureArray(materials, MATERIAL_SIZE, 2 * TEX_COUNT,
                                           VK_FORMAT_R8G8B8A8_SRGB, materialImage_, materialMemory_, materialView_);
     si.magFilter = VK_FILTER_LINEAR;
     si.maxLod = float(materialMips - 1);
     check(vkCreateSampler(device_, &si, nullptr, &materialSampler_), "material sampler");
+    // Same size and mip count as the materials, so the material sampler fits.
+    createTextureArray(loadTreeTextures(materials), MATERIAL_SIZE, 2 * TREE_TEX_COUNT, VK_FORMAT_R8G8B8A8_SRGB,
+                       treeImage_, treeMemory_, treeView_);
 
-    // Binding 0 = classic blocks, 1 = sprites, 2 = 512px material packs.
-    VkDescriptorSetLayoutBinding bindings[3]{};
-    for (uint32_t i = 0; i < 3; ++i) {
+    // Binding 0 = classic blocks (+ classic tree layers), 1 = sprites,
+    // 2 = 512px material packs, 3 = 512px tree textures for those packs.
+    constexpr uint32_t kBindings = 4;
+    VkDescriptorSetLayoutBinding bindings[kBindings]{};
+    for (uint32_t i = 0; i < kBindings; ++i) {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[i].descriptorCount = 1;
@@ -618,11 +627,11 @@ void Renderer::createTextures(const std::vector<uint8_t>& textures, int texSize,
     }
     VkDescriptorSetLayoutCreateInfo li{};
     li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    li.bindingCount = 3;
+    li.bindingCount = kBindings;
     li.pBindings = bindings;
     check(vkCreateDescriptorSetLayout(device_, &li, nullptr, &setLayout_), "set layout");
 
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kBindings};
     VkDescriptorPoolCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pi.maxSets = 1;
@@ -637,11 +646,12 @@ void Renderer::createTextures(const std::vector<uint8_t>& textures, int texSize,
     dai.pSetLayouts = &setLayout_;
     check(vkAllocateDescriptorSets(device_, &dai, &descriptorSet_), "descriptor set");
 
-    VkDescriptorImageInfo imgs[3] = {{sampler_, texView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                     {spriteSampler_, spriteView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                     {materialSampler_, materialView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-    VkWriteDescriptorSet w[3]{};
-    for (uint32_t i = 0; i < 3; ++i) {
+    VkDescriptorImageInfo imgs[kBindings] = {{sampler_, texView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                             {spriteSampler_, spriteView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                             {materialSampler_, materialView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                             {materialSampler_, treeView_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    VkWriteDescriptorSet w[kBindings]{};
+    for (uint32_t i = 0; i < kBindings; ++i) {
         w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[i].dstSet = descriptorSet_;
         w[i].dstBinding = i;
@@ -649,7 +659,7 @@ void Renderer::createTextures(const std::vector<uint8_t>& textures, int texSize,
         w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         w[i].pImageInfo = &imgs[i];
     }
-    vkUpdateDescriptorSets(device_, 3, w, 0, nullptr);
+    vkUpdateDescriptorSets(device_, kBindings, w, 0, nullptr);
 }
 
 // -------------------------------------------------------------- pipelines --
@@ -1001,6 +1011,75 @@ void Renderer::collectRetired(bool all) {
 
 // ------------------------------------------------------------------ frame --
 
+namespace {
+// Minimal PNG writer (RGB, uncompressed deflate) for screenshots.
+bool writePng(const std::string& path, const uint8_t* rgba, int w, int h, bool bgr) {
+    static uint32_t crcTable[256];
+    if (!crcTable[1])
+        for (uint32_t n = 0; n < 256; ++n) {
+            uint32_t c = n;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            crcTable[n] = c;
+        }
+    std::vector<uint8_t> raw;
+    raw.reserve((size_t)h * (w * 3 + 1));
+    for (int y = 0; y < h; ++y) {
+        raw.push_back(0); // filter: none
+        for (int x = 0; x < w; ++x) {
+            const uint8_t* p = rgba + ((size_t)y * w + x) * 4;
+            raw.push_back(bgr ? p[2] : p[0]);
+            raw.push_back(p[1]);
+            raw.push_back(bgr ? p[0] : p[2]);
+        }
+    }
+    std::vector<uint8_t> z = {0x78, 0x01};
+    uint32_t a = 1, b = 0;
+    for (uint8_t v : raw) {
+        a = (a + v) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    for (size_t off = 0; off < raw.size() || off == 0;) {
+        size_t n = std::min<size_t>(65535, raw.size() - off);
+        bool last = off + n == raw.size();
+        z.push_back(last ? 1 : 0);
+        z.push_back((uint8_t)(n & 0xFF));
+        z.push_back((uint8_t)(n >> 8));
+        z.push_back((uint8_t)(~n & 0xFF));
+        z.push_back((uint8_t)((~n >> 8) & 0xFF));
+        z.insert(z.end(), raw.begin() + off, raw.begin() + off + n);
+        off += n;
+        if (last) break;
+    }
+    uint32_t adler = (b << 16) | a;
+    for (int i = 3; i >= 0; --i) z.push_back((uint8_t)(adler >> (8 * i)));
+
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    auto be32 = [&](uint32_t v) {
+        uint8_t q[4] = {(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
+        std::fwrite(q, 1, 4, f);
+    };
+    auto chunk = [&](const char* type, const std::vector<uint8_t>& data) {
+        be32((uint32_t)data.size());
+        uint32_t c = 0xFFFFFFFFu;
+        for (int i = 0; i < 4; ++i) c = crcTable[(c ^ (uint8_t)type[i]) & 0xFF] ^ (c >> 8);
+        for (uint8_t v : data) c = crcTable[(c ^ v) & 0xFF] ^ (c >> 8);
+        std::fwrite(type, 1, 4, f);
+        if (!data.empty()) std::fwrite(data.data(), 1, data.size(), f);
+        be32(c ^ 0xFFFFFFFFu);
+    };
+    const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    std::fwrite(sig, 1, 8, f);
+    std::vector<uint8_t> ihdr = {(uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w,
+                                 (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h,
+                                 8, 2, 0, 0, 0};
+    chunk("IHDR", ihdr);
+    chunk("IDAT", z);
+    chunk("IEND", {});
+    return std::fclose(f) == 0;
+}
+} // namespace
+
 void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>& items,
                          const std::vector<LineVertex>& worldLines, const std::vector<LineVertex>& hudLines) {
     int fbw, fbh;
@@ -1109,6 +1188,37 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
 
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(),cmd);
     vkCmdEndRenderPass(cmd);
+
+    // Screenshot: copy the finished image out before it is presented.
+    VkBuffer shotBuffer = VK_NULL_HANDLE;
+    VkDeviceMemory shotMemory = VK_NULL_HANDLE;
+    std::string shotPath;
+    if (!screenshotPath_.empty() && swapchainReadable_) {
+        shotPath.swap(screenshotPath_);
+        createBuffer((VkDeviceSize)extent_.width * extent_.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, shotBuffer, shotMemory);
+        VkImageMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = swapImages_[imageIndex];
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &b);
+        VkBufferImageCopy c{};
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = {extent_.width, extent_.height, 1};
+        vkCmdCopyImageToBuffer(cmd, swapImages_[imageIndex], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shotBuffer, 1, &c);
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b.dstAccessMask = 0;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &b);
+    }
     check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
 
     std::vector<VkSemaphore> waits{imageAvailable_[frame_]};
@@ -1125,6 +1235,19 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
     si.pSignalSemaphores = &renderFinished_[imageIndex];
     check(vkQueueSubmit(queue_, 1, &si, inFlight_[frame_]), "vkQueueSubmit");
     pendingResident_.clear();
+    if (shotBuffer) {
+        vkWaitForFences(device_, 1, &inFlight_[frame_], VK_TRUE, UINT64_MAX);
+        void* mapped = nullptr;
+        vkMapMemory(device_, shotMemory, 0, VK_WHOLE_SIZE, 0, &mapped);
+        bool bgr = surfaceFormat_.format == VK_FORMAT_B8G8R8A8_SRGB || surfaceFormat_.format == VK_FORMAT_B8G8R8A8_UNORM;
+        if (writePng(shotPath, (const uint8_t*)mapped, (int)extent_.width, (int)extent_.height, bgr))
+            std::printf("Screenshot saved: %s\n", shotPath.c_str());
+        else
+            std::fprintf(stderr, "Screenshot failed: %s\n", shotPath.c_str());
+        vkUnmapMemory(device_, shotMemory);
+        vkDestroyBuffer(device_, shotBuffer, nullptr);
+        vkFreeMemory(device_, shotMemory, nullptr);
+    }
 
     VkPresentInfoKHR pi{};
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -1174,6 +1297,9 @@ void Renderer::shutdown() {
     vkDestroyImageView(device_, materialView_, nullptr);
     vkDestroyImage(device_, materialImage_, nullptr);
     vkFreeMemory(device_, materialMemory_, nullptr);
+    vkDestroyImageView(device_, treeView_, nullptr);
+    vkDestroyImage(device_, treeImage_, nullptr);
+    vkFreeMemory(device_, treeMemory_, nullptr);
     destroySwapchain();
     vkDestroyRenderPass(device_, renderPass_, nullptr);
     vkDestroyCommandPool(device_, commandPool_, nullptr);

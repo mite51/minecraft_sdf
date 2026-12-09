@@ -7,6 +7,7 @@
 #include "trees/tree_placement.h"
 #include "trees/tree_voxelize.h"
 #include "trees/tree_mesher.h"
+#include "trees/tree_textures.h"
 #include "terrain_mesh.h"
 #include <chrono>
 #include <map>
@@ -323,7 +324,8 @@ int main() {
             tris = idx.size() / 3;
             sideArea = 0;
             for (size_t i = 0; i < idx.size(); i += 3) {
-                if (v[idx[i]].layers[0] != TEX_LOG_SIDE) continue;
+                const Vertex& a = v[idx[i]];
+                if (a.layers[1] != FINISH_TREE || a.layers[0] > TREE_TEX_BARK_SMOOTH) continue; // bark sides only
                 Vec3 p[3];
                 for (int j = 0; j < 3; ++j) p[j] = Vec3(v[idx[i + j]].pos[0], v[idx[i + j]].pos[1], v[idx[i + j]].pos[2]);
                 sideArea += 0.5 * length(cross(p[1] - p[0], p[2] - p[0]));
@@ -351,11 +353,19 @@ int main() {
         struct Tri { Vec3 p[3]; };
         std::vector<Tri> tris;
         CanopyMeshStats total;
+        bool canopyMaterialOk = true, canopyTintOk = true;
+        std::set<int> layersSeen;
         for (int cz = -11; cz <= -6; ++cz)
             for (int cx = -2; cx <= 3; ++cx) {
                 std::vector<Vertex> v;
                 std::vector<uint32_t> idx;
                 emitTreeCanopy(w, *w.find(cx, cz), nullptr, v, idx, &total);
+                for (const Vertex& vv : v) {
+                    canopyMaterialOk &= vv.layers[1] == FINISH_TREE && (vv.layers[0] == TREE_TEX_CANOPY_BROADLEAF ||
+                                                                       vv.layers[0] == TREE_TEX_CANOPY_NEEDLE);
+                    canopyTintOk &= vv.blend[1] > 20 && vv.blend[1] < 250;
+                    layersSeen.insert(vv.layers[0]);
+                }
                 for (size_t i = 0; i < idx.size(); i += 3) {
                     Tri t;
                     for (int j = 0; j < 3; ++j) {
@@ -393,6 +403,9 @@ int main() {
                     total.quads, checked, open);
         CHECK(checked > 1000, "The patch should contain canopy surface to check");
         CHECK(open == 0, "Canopy surface must be closed across chunk borders");
+        CHECK(canopyMaterialOk, "Canopy vertices must carry FINISH_TREE and a canopy texture layer");
+        CHECK(canopyTintOk, "Canopy vertices must carry a leaf tint");
+        CHECK(!layersSeen.empty(), "The patch should contain canopy vertices");
 
         // Carve the leaf voxel nearest the middle of the patch and remesh its chunk.
         int lx = 0, ly = -1, lz = 0;
@@ -486,8 +499,10 @@ int main() {
         // (canopy surface vertices of border cells may overhang by up to one 2/3-block grid step;
         // bark tubes belong to the chunk holding their axis voxel, so a trunk may overhang by its radius)
         for (const Vertex& v : verts) {
-            bool bark = v.layers[0] == TEX_LOG_SIDE || v.layers[0] == TEX_LOG_TOP;
-            float margin = (v.layers[0] == TEX_LEAVES) ? 0.70f : (bark ? 1.4f : 0.03f);
+            bool tree = v.layers[1] == FINISH_TREE;
+            bool canopy = tree && v.layers[0] >= TREE_TEX_CANOPY_BROADLEAF;
+            bool leafPuff = !tree && v.layers[0] == TEX_LEAVES;
+            float margin = (canopy || leafPuff) ? 0.70f : (tree ? 1.4f : 0.03f);
             CHECK(v.pos[0] >= -margin && v.pos[0] <= 16.0f + margin, "Vertex X clipped within chunk seam bounds");
             CHECK(v.pos[2] >= -margin && v.pos[2] <= 16.0f + margin, "Vertex Z clipped within chunk seam bounds");
         }

@@ -46,6 +46,7 @@ struct App {
     int smokeFrames = 0;
     bool streamSmoke = false;
     int lastSmokeStep = -1;
+    std::string screenshotPath; // --screenshot: saved on the last smoke frame
     bool wireframe = false;
     MaterialMode materialMode = MaterialMode::Generated;
 
@@ -332,8 +333,13 @@ int main(int argc, char** argv) {
         } else if (arg == "--stream-smoke" && i + 1 < argc) {
             app.smokeFrames = std::max(1, std::atoi(argv[++i]));
             app.streamSmoke = true;
+        } else if (arg == "--screenshot" && i + 1 < argc) {
+            app.screenshotPath = argv[++i];
+            if (!app.smokeFrames) app.smokeFrames = 60;
+        } else if (arg == "--materials" && i + 1 < argc) {
+            app.materialMode = MaterialMode(std::clamp(std::atoi(argv[++i]), 0, (int)MaterialMode::Count - 1));
         } else {
-            std::puts("Options: --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames --treelab --legacy-trees");
+            std::puts("Options: --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames --treelab --legacy-trees --screenshot file.png --materials 0-4");
             return 1;
         }
     }
@@ -408,7 +414,7 @@ int main(int argc, char** argv) {
 
     int exitCode = 0;
     try {
-        app.renderer.init(app.window, generateBlockTextures(), TEX_SIZE, TEX_COUNT,
+        app.renderer.init(app.window, generateClassicTextures(), TEX_SIZE, CLASSIC_LAYER_COUNT,
                           loadSprites(), SPRITE_SIZE, SPRITE_COUNT, app.gpuTerrain);
         if(app.gpuTerrain)app.terrainGpu=std::make_unique<GpuTerrain>((2*app.renderRadius+3)/4+8);
         styleSDFPalette();
@@ -673,6 +679,8 @@ int main(int argc, char** argv) {
 
             if (app.smokeFrames && loaded) {
                 if (measured++) measuredSeconds += dt;
+                if (measured == app.smokeFrames && !app.screenshotPath.empty())
+                    app.renderer.requestScreenshot(app.screenshotPath); // drawn by the final frame
                 if (measured > app.smokeFrames) {
                     std::printf("MineCraftSDF smoke: %d steady frames, %.2f ms/frame, %d SDF chunks active (last CUDA build %.2f ms, %d tris).\n",
                                 measured - 1, 1000.0 * measuredSeconds / (measured - 1),

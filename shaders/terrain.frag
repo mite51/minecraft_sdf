@@ -13,6 +13,9 @@ layout(set = 0, binding = 0) uniform sampler2DArray blockTextures;
 // (SpriteLayer in src/sprites.h). Colours are stored as authored (sRGB values).
 layout(set = 0, binding = 1) uniform sampler2DArray spriteTextures;
 layout(set = 0, binding = 2) uniform sampler2DArray materialTextures;
+// Tree textures for the baked (layers 0-7) and generated (8-15) packs, in
+// TreeTexLayer order (src/trees/tree_textures.h).
+layout(set = 0, binding = 3) uniform sampler2DArray treeTextures;
 
 layout(location = 0) in vec3 vNormal;
 layout(location = 1) in vec2 vUV;
@@ -352,13 +355,15 @@ Surf logSide(vec2 p, float fw) {
 }
 
 // The cut end of a log; one set of rings per block, each block's different.
-Surf logTop(vec2 p, float fw) {
+// `square` = 1 squares the rings off toward the block edge (log blocks),
+// 0 keeps them round (tree stumps); wood and bark are the two base colours.
+Surf endGrain(vec2 p, float fw, float square, vec3 woodCol, vec3 barkCol) {
     float cxf = floor(p.x), cyf = floor(p.y);
     int cx = int(cxf), cy = int(cyf);
     float qx = p.x - cxf - 0.5, qy = p.y - cyf - 0.5;
     float dx = abs(qx), dy = abs(qy);
     // Round rings in the middle that square off toward the edge of the block.
-    float e = 2.0 + 7.0 * ss(0.22, 0.5, max(dx, dy));
+    float e = 2.0 + 7.0 * square * ss(0.22, 0.5, max(dx, dy));
     float r = pow(pow(dx, e) + pow(dy, e), 1.0 / e);
     r += 0.010 * fbm(p, 4.0, 3, fw, 71u);
 
@@ -378,35 +383,37 @@ Surf logTop(vec2 p, float fw) {
     float len = 0.12 + 0.30 * rnd(sector, cs, 78u);
     float crack = thinLine(arc, 0.0045, 1.5 * fw) * ss(len, len * 0.6, r) * ss(0.01, 0.04, r);
     tone *= 1.0 - 0.45 * crack;
-    vec3 wood = vec3(0.70, 0.55, 0.33) * tone;
+    vec3 wood = woodCol * tone;
 
     float barkN = fbm(p, 24.0, 3, fw, 76u), isBark = ss(0.435, 0.45, r);
-    vec3 col = mix(wood, vec3(0.34, 0.24, 0.14) * (0.85 + 0.30 * barkN), isBark);
+    vec3 col = mix(wood, barkCol * (0.85 + 0.30 * barkN), isBark);
     float cambium = ss(0.02, 0.0, abs(r - 0.44));
     Surf s;
     s.col = col * (1.0 - 0.21 * cambium);
     s.h = (mix(0.55 + 0.06 * ring - 0.40 * crack, 0.72 + 0.25 * barkN, isBark) - 0.15 * cambium) * 0.025;
     return s;
 }
+Surf logTop(vec2 p, float fw) { return endGrain(p, fw, 1.0, vec3(0.70, 0.55, 0.33), vec3(0.34, 0.24, 0.14)); }
 
 // ---------------------------------------------------------------- leaves --
-// Layers of leaves stamped from the leaf sprite over the dark inside of the tree.
-Surf leaves(vec2 p, float fw) {
+// Layers of leaves stamped from a sprite (`layer`) over the dark inside of the tree.
+Surf stampedLeaves(vec2 p, float fw, int layer, float cells) {
     float big = 1.0 + 0.22 * fbm(p, 0.45, 3, fw, 80u); // sunlit and shaded clumps
     Surf s;
     s.col = vec3(0.04, 0.10, 0.04) * (1.0 + 0.5 * fbm(p, 16.0, 2, fw, 81u));
     s.h = 0.05;
-    float k = lod(LEAF_CELLS * 1.8, fw);
+    float k = lod(cells * 1.8, fw);
     if (k > 0.0) {
-        s = stampLayer(s, p, LEAF_CELLS + 2.0, 1.4, 0, 82u, vec3(0.42, 0.52, 0.40), vec3(0.58, 0.68, 0.50), 0.40, 0.30, fw);
-        s = stampLayer(s, p + vec2(0.37, 0.61), LEAF_CELLS + 1.0, 1.4, 0, 88u, vec3(0.66, 0.76, 0.60), vec3(0.86, 0.95, 0.74), 0.65, 0.35, fw);
-        s = stampLayer(s, p + vec2(0.71, 0.13), LEAF_CELLS, 1.4, 0, 94u, vec3(0.92, 1.00, 0.86), vec3(1.16, 1.22, 1.00), 0.90, 0.40, fw);
+        s = stampLayer(s, p, cells + 2.0, 1.4, layer, 82u, vec3(0.42, 0.52, 0.40), vec3(0.58, 0.68, 0.50), 0.40, 0.30, fw);
+        s = stampLayer(s, p + vec2(0.37, 0.61), cells + 1.0, 1.4, layer, 88u, vec3(0.66, 0.76, 0.60), vec3(0.86, 0.95, 0.74), 0.65, 0.35, fw);
+        s = stampLayer(s, p + vec2(0.71, 0.13), cells, 1.4, layer, 94u, vec3(0.92, 1.00, 0.86), vec3(1.16, 1.22, 1.00), 0.90, 0.40, fw);
     }
     // Far away the individual leaves blur into their average colour.
     s.col = mix(LEAF_FAR * (1.0 + 0.25 * fbm(p, 3.0, 3, fw, 83u)), s.col, k) * big;
     s.h = mix(0.5, s.h, k) * 0.060;
     return s;
 }
+Surf leaves(vec2 p, float fw) { return stampedLeaves(p, fw, 0, LEAF_CELLS); }
 
 // ---------------------------------------------------------------- planks --
 float nail(float dj, float bv, float ny) {
@@ -531,6 +538,91 @@ Surf surface(int layer, vec2 p, float v, float fw) {
     return s;
 }
 
+// ----------------------------------------------------------------- trees --
+// Bark p: x runs around the trunk, y along it (both in blocks). End grain p:
+// the unit square, centre at 0.5 (plus a whole-number offset per stump).
+Surf barkOak(vec2 p, float fw) {
+    Surf s = logSide(p, fw);
+    // Moss settles in the furrows on some stretches of the trunk.
+    float moss = ss(0.15, 0.45, fbm(vec2(p.x * 1.4, p.y * 0.7), 1.2, 3, fw, 531u)) * ss(0.030, 0.012, s.h);
+    s.col = mix(s.col, vec3(0.20, 0.30, 0.11) * (0.8 + 0.4 * nz(p, 30.0, fw, 532u)), 0.75 * moss);
+    return s;
+}
+
+Surf barkBirch(vec2 p, float fw) {
+    float base = 0.90 + 0.07 * fbm(p, 3.0, 3, fw, 501u) + 0.04 * nz(p, 40.0, fw, 502u);
+    vec3 col = vec3(0.93, 0.91, 0.85) * base;
+    // Lenticels: short dark dashes across the trunk, in rows about 11 per block.
+    float row = p.y * 11.0;
+    float rf = floor(row);
+    int ri = int(rf);
+    float dy = (row - rf - 0.5) / 11.0;
+    float xs = p.x * 3.0 + 7.0 * rnd(ri, 0, 503u);
+    float xf = floor(xs);
+    int xi = int(xf);
+    float along = xs - xf;
+    float on = rnd(xi, ri, 504u) > 0.55 ? 1.0 : 0.0;
+    float taper = ss(0.0, 0.25, along) * ss(1.0, 0.6, along);
+    float dash = on * taper * thinLine(abs(dy), 0.005 + 0.007 * rnd(xi, ri, 505u), fw);
+    // Black rough patches where the bark has cracked.
+    float rough = ss(0.50, 0.60, fbm(vec2(p.x * 1.3, p.y * 0.8), 1.5, 3, fw, 506u));
+    vec3 dark = vec3(0.16, 0.14, 0.13) * (0.8 + 0.4 * nz(p, 30.0, fw, 507u));
+    Surf s;
+    s.col = mix(col, dark, max(dash, 0.9 * rough));
+    s.h = (0.6 - 0.4 * dash - 0.35 * rough + 0.05 * nz(p, 40.0, fw, 502u)) * 0.03;
+    return s;
+}
+
+Surf barkConifer(vec2 p, float fw) {
+    // Irregular plates, taller than wide, split by dark fissures.
+    vec2 q = vec2(p.x * 4.0, p.y * 2.2) + 0.25 * vec2(fbm(p, 2.0, 2, fw, 511u), fbm(p, 2.0, 2, fw, 512u));
+    Cell c = worley(q, 513u);
+    float edge = c.f2 - c.f1;
+    float fissure = thinLine(edge, 0.10, 4.0 * fw);
+    float plate = 0.85 + 0.30 * urnd(c.id, 1u) + 0.12 * fbm(p, 18.0, 2, fw, 514u);
+    vec3 col = vec3(0.52, 0.30, 0.19) * plate;
+    col = mix(col, vec3(0.62, 0.45, 0.36) * plate, 0.35 * ss(0.3, 0.8, urnd(c.id, 2u))); // flaky grey-pink
+    Surf s;
+    s.col = mix(col, vec3(0.13, 0.10, 0.09), fissure);
+    s.h = (0.75 * ss(0.0, 0.35, edge) + 0.15 * urnd(c.id, 3u)) * 0.06;
+    return s;
+}
+
+Surf barkSmooth(vec2 p, float fw) {
+    float t = 0.92 + 0.08 * fbm(p, 2.5, 3, fw, 521u) + 0.03 * nz2(p, 30.0, 3.0, fw, 522u);
+    vec3 col = vec3(0.50, 0.51, 0.44) * t;
+    float crack = thinLine(abs(nz2(p, 9.0, 0.8, fw, 523u)), 0.02, 9.0 * fw) * ss(0.2, 0.6, fbm(p, 1.5, 2, fw, 524u));
+    float ring = 0.5 * thinLine(abs(fract(p.y * 1.7 + 0.2 * nz(p, 1.0, fw, 525u)) - 0.5), 0.015, 1.7 * fw);
+    Cell c = worley(p * 6.0, 526u);
+    float lichen = ss(0.32, 0.22, c.f1) * (urnd(c.id, 1u) > 0.75 ? 1.0 : 0.0);
+    col = mix(col, vec3(0.62, 0.68, 0.48), 0.8 * lichen);
+    Surf s;
+    s.col = col * (1.0 - 0.45 * crack - 0.25 * ring);
+    s.h = (0.6 - 0.4 * crack - 0.2 * ring + 0.1 * lichen) * 0.02;
+    return s;
+}
+
+// Light, almost colourless leaves: each tree's tint supplies the hue, so they
+// average about 1 / LEAF_TINT_GAIN (src/trees/tree_textures.h).
+Surf treeCanopy(vec2 p, float fw, int layer, float cells) {
+    Surf s = stampedLeaves(p, fw, layer, cells);
+    float l = 0.30 * s.col.x + 0.59 * s.col.y + 0.11 * s.col.z;
+    s.col = mix(vec3(l, l, l), s.col, 0.25) * 2.4;
+    return s;
+}
+
+// Layer numbers match TreeTexLayer in src/trees/tree_textures.h.
+Surf treeSurface(int layer, vec2 p, float fw) {
+    if (layer == 0) return barkOak(p, fw);
+    if (layer == 1) return barkBirch(p, fw);
+    if (layer == 2) return barkConifer(p, fw);
+    if (layer == 3) return barkSmooth(p, fw);
+    if (layer == 4) return endGrain(p, fw, 0.0, vec3(0.80, 0.70, 0.52), vec3(0.42, 0.40, 0.36));
+    if (layer == 5) return endGrain(p, fw, 0.0, vec3(0.82, 0.56, 0.28), vec3(0.45, 0.24, 0.15));
+    if (layer == 6) return treeCanopy(p, fw, 0, LEAF_CELLS);
+    return treeCanopy(p, fw, 2, LEAF_CELLS + 2.0); // needles (sprite layer 2)
+}
+
 // ------------------------------------------------------------- overlays --
 float overlayMask(float w, vec2 p, float fw, float reach, float wander, float lumps, float teeth, float soft, uint seed) {
     if (w <= 0.0) return 0.0;
@@ -593,6 +685,30 @@ void main() {
     float fw=.75*max(length(dpx),length(dpy));
     uint base=vLayers.x & 15u, style=vLayers.x >> 4, finish=vLayers.y;
     float mask=0.;
+    vec3 color, cover;
+    float height=0.;
+    if (finish == 8u) {
+        // Trees (src/trees/tree_textures.h): bark and end grain use the mesh
+        // UVs, canopies the world projection; blend.rgb is the tint.
+        style = 0u;
+        int tl = int(vLayers.x);
+        bool canopy = tl >= 6;
+        vec2 tuv = canopy ? uv : vUV;
+        float tfw = canopy ? fw : .75*max(length(dFdx(vUV)), length(dFdy(vUV)));
+        if (pc.fogColor.a < .5) {
+            Surf s = treeSurface(tl, tuv, tfw);
+            color = pow(max(s.col, vec3(0)), vec3(2.2));
+            height = s.h;
+        } else if (pc.fogColor.a < 1.5) {
+            color = texture(blockTextures, vec3(tuv, float(11 + tl))).rgb; // after the TEX_COUNT block layers
+        } else {
+            float offset = pc.fogColor.a < 2.5 ? 0. : 8.;
+            vec4 t = texture(treeTextures, vec3(tuv, offset + float(tl)));
+            color = t.rgb;
+            if (offset == 0.) height = .08 * t.a;
+        }
+        color *= pow(vBlend.rgb * 2.0, vec3(2.2));
+    } else {
     if(finish!=0u) {
         float authored=float(vLayers.z)/256.;
         float depth=min(authored,.75*vUV.y);
@@ -604,8 +720,6 @@ void main() {
     }
     int top=int(vLayers.w);
     vec2 topUV = vUV.x < 0. ? vWorld.xz : uv;
-    vec3 color, cover;
-    float height=0.;
     if(pc.fogColor.a<.5) {
         Surf under=surface(int(base),uv,0.,fw), over=under;
         if(finish!=0u)over=surface(top,topUV,0.,fw);
@@ -651,6 +765,7 @@ void main() {
         spread(color,height,0, spreadMask(vBlend.x,false,vWorld.xz,fw)*vBlend.z, vWorld.xz,dx,dy,fw);
     if (vBlend.y > 0.)
         spread(color,height,9, spreadMask(vBlend.y,true,vWorld.xz,fw)*vBlend.w, vWorld.xz,dx,dy,fw);
+    } // not a tree
     vec3 n=normalize(vNormal);
     if (pc.fogColor.a > 3.5) {
         // SDFRefine Feature Overlay: Smooth=blue, Crease=orange, Corner=red, Material Seam=green

@@ -6,6 +6,7 @@
 
 #include "blocks.h"
 #include "noise.h"
+#include "trees/tree_textures.h"
 
 constexpr int TEX_SIZE = 16;
 
@@ -79,3 +80,78 @@ inline std::vector<uint8_t> generateBlockTextures() {
         }
     return data;
 }
+
+// Classic 16x16 tree textures (TreeTexLayer order). Leaf layers are light and
+// nearly grey: each tree's tint supplies the hue.
+inline std::vector<uint8_t> generateTreeTextures() {
+    std::vector<uint8_t> data((size_t)TREE_TEX_COUNT * TEX_SIZE * TEX_SIZE * 4);
+    auto put = [&](int layer, int x, int y, float r, float g, float b) {
+        auto to8 = [](float v) { return (uint8_t)(v < 0 ? 0 : (v > 1 ? 255 : (int)(v * 255.0f + 0.5f))); };
+        uint8_t* p = &data[(((size_t)layer * TEX_SIZE + y) * TEX_SIZE + x) * 4];
+        p[0] = to8(r); p[1] = to8(g); p[2] = to8(b); p[3] = 255;
+    };
+    auto rnd = [](int x, int y, uint32_t seed) { return hash01(x, y, seed); };
+    for (int y = 0; y < TEX_SIZE; ++y)
+        for (int x = 0; x < TEX_SIZE; ++x) {
+            // Oak: deep dark furrows between blocky ridges, a little moss.
+            float oak = 0.78f + 0.22f * rnd(x, y / 3, 301) + 0.10f * rnd(x, y, 302);
+            bool furrow = rnd(x, 0, 303) > 0.62f || (rnd(x, y / 5, 304) > 0.9f);
+            if (furrow) oak *= 0.55f;
+            if (furrow && rnd(x, y, 305) > 0.7f) put(TREE_TEX_BARK_OAK, x, y, 0.22f, 0.30f, 0.14f);
+            else put(TREE_TEX_BARK_OAK, x, y, 0.38f * oak, 0.30f * oak, 0.22f * oak);
+
+            // Birch: chalky white with short dark horizontal slashes.
+            float bw = 0.86f + 0.10f * rnd(x, y, 311);
+            int row = y / 3;
+            bool slash = (y % 3 == 1) && rnd(x / 3, row, 312) > 0.72f;
+            bool patch = rnd(x / 4, y / 4, 313) > 0.93f;
+            if (slash || patch) put(TREE_TEX_BARK_BIRCH, x, y, 0.16f, 0.15f, 0.14f);
+            else put(TREE_TEX_BARK_BIRCH, x, y, 0.92f * bw, 0.90f * bw, 0.84f * bw);
+
+            // Conifer: reddish plates (offset 4x6 bricks) with dark fissures.
+            int pr = y / 6;
+            int px = (x + (pr % 2) * 2) % 4;
+            bool fissure = (y % 6 == 5) || px == 3;
+            float cp = 0.82f + 0.25f * rnd((x + (pr % 2) * 2) / 4, pr, 321) + 0.08f * rnd(x, y, 322);
+            if (fissure) put(TREE_TEX_BARK_CONIFER, x, y, 0.20f, 0.15f, 0.13f);
+            else put(TREE_TEX_BARK_CONIFER, x, y, 0.55f * cp, 0.32f * cp, 0.20f * cp);
+
+            // Smooth: soft grey-olive, faint vertical cracks and a ring mark.
+            float sm = 0.90f + 0.10f * rnd(x, y, 331);
+            if (rnd(x, y / 6, 332) > 0.88f) sm *= 0.75f;
+            if (y == 11) sm *= 0.85f;
+            if (rnd(x, y, 333) > 0.95f) put(TREE_TEX_BARK_SMOOTH, x, y, 0.60f, 0.64f, 0.46f);
+            else put(TREE_TEX_BARK_SMOOTH, x, y, 0.50f * sm, 0.50f * sm, 0.44f * sm);
+
+            // End grain: rings around the middle, bark at the rim.
+            float dx = x - 7.5f, dy = y - 7.5f;
+            float r = std::sqrt(dx * dx + dy * dy);
+            float rc = (((int)r) % 2 ? 0.92f : 1.06f) * (0.95f + 0.08f * rnd(x, y, 341));
+            bool rim = r > 7.0f;
+            if (rim) {
+                put(TREE_TEX_ENDGRAIN_LIGHT, x, y, 0.46f, 0.44f, 0.40f);
+                put(TREE_TEX_ENDGRAIN_CONIFER, x, y, 0.42f, 0.24f, 0.16f);
+            } else {
+                put(TREE_TEX_ENDGRAIN_LIGHT, x, y, 0.80f * rc, 0.70f * rc, 0.52f * rc);
+                put(TREE_TEX_ENDGRAIN_CONIFER, x, y, 0.82f * rc, 0.58f * rc, 0.30f * rc);
+            }
+
+            // Canopies: light, almost grey, with dark gaps.
+            float l = 0.70f + 0.40f * rnd(x, y, 351);
+            if (rnd(x, y, 352) > 0.80f) l *= 0.45f;
+            put(TREE_TEX_CANOPY_BROADLEAF, x, y, 0.60f * l, 0.66f * l, 0.56f * l);
+            float n = 0.72f + 0.35f * rnd(x, y / 2, 361); // short vertical needle streaks
+            if (rnd(x, y, 362) > 0.78f) n *= 0.45f;
+            put(TREE_TEX_CANOPY_NEEDLE, x, y, 0.56f * n, 0.64f * n, 0.60f * n);
+        }
+    return data;
+}
+
+// Block textures followed by the tree textures: the Classic texture array.
+inline std::vector<uint8_t> generateClassicTextures() {
+    std::vector<uint8_t> data = generateBlockTextures();
+    std::vector<uint8_t> trees = generateTreeTextures();
+    data.insert(data.end(), trees.begin(), trees.end());
+    return data;
+}
+constexpr int CLASSIC_LAYER_COUNT = TEX_COUNT + TREE_TEX_COUNT;

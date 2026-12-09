@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "../world.h"
+#include "tree_textures.h"
 
 namespace {
 
@@ -11,22 +12,23 @@ constexpr float kTwoPi = 6.28318530718f;
 
 inline int8_t packNorm(float v) { return (int8_t)std::lround(clampf(v, -1.0f, 1.0f) * 127.0f); }
 
-// Same layout and defaults as the terrain mesher's round logs, so the shader
-// treats the bark exactly like LOG faces (side texture, end-grain caps).
-inline Vertex barkVert(const Vec3& p, const Vec3& n, float u, uint8_t tex) {
-    Vertex v{};
-    v.pos[0] = p.x;
-    v.pos[1] = p.y;
-    v.pos[2] = p.z;
-    v.normal[0] = packNorm(n.x);
-    v.normal[1] = packNorm(n.y);
-    v.normal[2] = packNorm(n.z);
-    v.uv[0] = u;
-    v.uv[1] = 1.0f;
-    v.blend[2] = 255;
-    v.blend[3] = 255;
-    v.layers[0] = tex;
-    return v;
+// Tree vertex (see tree_textures.h): uv = bark coordinates in blocks.
+inline Vertex barkVert(const Vec3& p, const Vec3& n, float u, float v, uint8_t layer, const uint8_t tint[3]) {
+    Vertex vert{};
+    vert.pos[0] = p.x;
+    vert.pos[1] = p.y;
+    vert.pos[2] = p.z;
+    vert.normal[0] = packNorm(n.x);
+    vert.normal[1] = packNorm(n.y);
+    vert.normal[2] = packNorm(n.z);
+    vert.uv[0] = u;
+    vert.uv[1] = v;
+    vert.blend[0] = tint[0];
+    vert.blend[1] = tint[1];
+    vert.blend[2] = tint[2];
+    vert.layers[0] = layer;
+    vert.layers[1] = FINISH_TREE;
+    return vert;
 }
 
 int sidesFor(float r) { return r >= 0.6f ? 12 : (r >= 0.3f ? 8 : (r >= 0.12f ? 6 : 4)); }
@@ -41,16 +43,18 @@ Vec3 projectOut(const Vec3& u, const Vec3& t) {
     return length(p) > 1e-5f ? normalize(p) : anyPerpendicular(t);
 }
 
-// A cross-section: centre, radius, tangent and a frame (u, v = u x t) around it.
+// A cross-section: centre, radius, tangent and a frame (u, v = u x t) around
+// it, plus its distance along the segment (bark texture V).
 struct Ring {
     Vec3 c, t, u, v;
-    float r;
+    float r, arc;
 };
 
 // Tangents and parallel-transported frames along one segment polyline. Rings
 // at nodes use the bisector of the neighbouring pieces so bends stay sealed.
 struct SegmentFrames {
     std::vector<Vec3> pieceDir, pieceU, nodeTan, nodeU;
+    std::vector<float> nodeArc;
 
     void build(const TreeSkeleton& t, const TreeSegment& s) {
         uint32_t n = s.nodeCount;
@@ -58,7 +62,12 @@ struct SegmentFrames {
         pieceU.resize(n - 1);
         nodeTan.resize(n);
         nodeU.resize(n);
-        for (uint32_t i = 0; i + 1 < n; ++i) pieceDir[i] = normalize(t.node(s, i + 1).p - t.node(s, i).p);
+        nodeArc.resize(n);
+        nodeArc[0] = 0.0f;
+        for (uint32_t i = 0; i + 1 < n; ++i) {
+            pieceDir[i] = normalize(t.node(s, i + 1).p - t.node(s, i).p);
+            nodeArc[i + 1] = nodeArc[i] + length(t.node(s, i + 1).p - t.node(s, i).p);
+        }
         for (uint32_t i = 0; i < n; ++i) {
             if (i == 0) nodeTan[i] = pieceDir[0];
             else if (i + 1 == n) nodeTan[i] = pieceDir[n - 2];
@@ -77,6 +86,7 @@ struct SegmentFrames {
         Ring r;
         r.c = a.p + (b.p - a.p) * k;
         r.r = lerpf(a.r, b.r, k);
+        r.arc = lerpf(nodeArc[piece], nodeArc[piece + 1], k);
         if (k <= 0.0f) {
             r.t = nodeTan[piece];
             r.u = nodeU[piece];
@@ -96,8 +106,13 @@ struct BarkWriter {
     std::vector<Vertex>& verts;
     std::vector<uint32_t>& idx;
     Vec3 origin; // chunk origin, subtracted from every position
-    uint8_t sideTex, capTex;
     TreeMeshStats* stats;
+    // Per tree / segment:
+    uint8_t sideTex = 0, capTex = 0;
+    uint8_t tint[3] = {128, 128, 128};
+    float wraps = 1.0f;          // bark texture repeats around the circumference
+    float uOffset = 0, vOffset = 0;
+    float capU = 0, capV = 0;    // whole-number offset: varies procedural end grain
 
     Vec3 point(const Ring& r, float c, float s) const { return r.c + r.u * (r.r * c) - r.v * (r.r * s) - origin; }
 
@@ -110,8 +125,9 @@ struct BarkWriter {
             float c = std::cos(ang), s = std::sin(ang);
             Vec3 na = normalize(a.u * c - a.v * s + a.t * slope);
             Vec3 nb = normalize(b.u * c - b.v * s + b.t * slope);
-            verts.push_back(barkVert(point(a, c, s), na, 0.0f, sideTex));
-            verts.push_back(barkVert(point(b, c, s), nb, 0.0f, sideTex));
+            float u = uOffset + wraps * (float)k / (float)sides;
+            verts.push_back(barkVert(point(a, c, s), na, u, vOffset - a.arc, sideTex, tint));
+            verts.push_back(barkVert(point(b, c, s), nb, u, vOffset - b.arc, sideTex, tint));
         }
         for (int k = 0; k < sides; ++k) {
             uint32_t a0 = base + 2 * k, b0 = a0 + 1, a1 = a0 + 2, b1 = a0 + 3;
@@ -124,10 +140,12 @@ struct BarkWriter {
     void cap(const Ring& r, int sides, float facing) {
         Vec3 n = r.t * facing;
         uint32_t c = (uint32_t)verts.size();
-        verts.push_back(barkVert(r.c - origin, n, -1.0f, capTex));
+        // End grain fills the unit square: centre (0.5, 0.5), bark ring at the edge.
+        verts.push_back(barkVert(r.c - origin, n, capU + 0.5f, capV + 0.5f, capTex, tint));
         for (int k = 0; k < sides; ++k) {
             float ang = kTwoPi * (float)k / (float)sides;
-            verts.push_back(barkVert(point(r, std::cos(ang), std::sin(ang)), n, -1.0f, capTex));
+            float c = std::cos(ang), s = std::sin(ang);
+            verts.push_back(barkVert(point(r, c, s), n, capU + 0.5f + 0.47f * c, capV + 0.5f + 0.47f * s, capTex, tint));
         }
         for (int k = 0; k < sides; ++k) {
             uint32_t p0 = c + 1 + (uint32_t)k, p1 = c + 1 + (uint32_t)((k + 1) % sides);
@@ -166,9 +184,7 @@ void voxelCrossings(const Vec3& a, const Vec3& b, std::vector<float>& out) {
 void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bool(float, float, float)>* skip,
                   std::vector<Vertex>& verts, std::vector<uint32_t>& idx, TreeMeshStats* stats) {
     if (chunk.treeKeys.empty()) return;
-    const BlockInfo& logInfo = blockInfo(LOG);
-    BarkWriter w{verts, idx, Vec3((float)(chunk.cx * CHUNK_SIZE), 0.0f, (float)(chunk.cz * CHUNK_SIZE)), logInfo.side,
-                 logInfo.top, stats};
+    BarkWriter w{verts, idx, Vec3((float)(chunk.cx * CHUNK_SIZE), 0.0f, (float)(chunk.cz * CHUNK_SIZE)), stats};
 
     auto isWood = [&](int x, int y, int z) { return world.getBlock(x, y, z) == TREE_WOOD; };
     auto ownedHere = [&](int x, int z) { return (x >> 4) == chunk.cx && (z >> 4) == chunk.cz; };
@@ -185,6 +201,10 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
     std::vector<float> cuts;
     for (const TreeKey& key : chunk.treeKeys) {
         const TreeSkeleton& t = world.trees.get(key);
+        const TreeSpecies& species = treeSpecies(t.species);
+        w.sideTex = treeBarkLayer(species.bark);
+        w.capTex = treeEndGrainLayer(species.endGrain);
+        for (int c = 0; c < 3; ++c) w.tint[c] = encodeTreeTint(t.barkTint[c]);
 
         // Trunk base: sink the first ring below the lowest ground around the
         // trunk so sloped terrain never shows a gap under the tree.
@@ -199,6 +219,18 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
         for (const TreeSegment& s : t.segments) {
             if (s.nodeCount < 2) continue;
             frames.build(t, s);
+            {
+                // Each segment gets its own patch of bark and end grain.
+                uint32_t h = t.seed * 0x9E3779B1u + (uint32_t)(&s - t.segments.data()) * 0x85EBCA6Bu;
+                h ^= h >> 15;
+                h *= 0x2C1B3C6Du;
+                h ^= h >> 12;
+                w.wraps = std::max(1.0f, std::round(kTwoPi * t.node(s, 0).r));
+                w.uOffset = (float)(h & 0xFF) / 256.0f;
+                w.vOffset = (float)((h >> 8) & 0xFF) / 16.0f;
+                w.capU = (float)((h >> 16) & 0x3F);
+                w.capV = (float)((h >> 22) & 0x3F);
+            }
             int sides = sidesFor(std::max(t.node(s, 0).r, t.node(s, s.nodeCount - 1).r));
 
             if (s.kind == SEG_TWIG) {

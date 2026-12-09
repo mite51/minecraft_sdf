@@ -124,6 +124,14 @@ Tree vertices set a new **finish ID** (`layers[1]`): `FINISH_BARK`, `FINISH_CANO
 - **Classic 16×16**: matching generated layers in `textures.h`, in a tree section of the procedural array.
 - Bark alpha holds a height value derived from luminance, for the existing `Surf.h` relief.
 
+**As built (phase 6):**
+- Tree vertices use finish ID `FINISH_TREE` (8). `layers[0]` is a `TreeTexLayer` (`src/trees/tree_textures.h`): 4 barks, 2 end grains, 2 canopies. `blend.rgb` holds the tint as `multiplier / 2`; the shader applies it in linear space. Leaf tints are scaled by `LEAF_TINT_GAIN` (1.6), so a species tint is roughly the canopy's average colour on screen.
+- Bark UVs run around the trunk (wrapped a whole number of times) and along the segment; caps map to the unit square. Each segment gets its own random offset. Canopies use the world projection.
+- Procedural: `barkOak/Birch/Conifer/Smooth`, `endGrain(square = 0)` and `treeCanopy` in `terrain.frag`. Needles stamp sprite layer 2, from `assets/needle.png` or a C++-drawn sprig when that file is absent.
+- Classic: 8 layers after the block layers in the classic array (`generateClassicTextures`).
+- Baked / Generated: binding 3, loaded from `assets/baked_trees.png` / `assets/generated_trees.png`. **Until those atlases exist, each pack derives stand-in layers from its own log and leaf materials** (`loadTreeTextures`). The leaf-card atlases (8.2) are not used until phase 7.
+- Debugging: `--screenshot file.png` (saves the last smoke frame) and `--materials 0-4` pick a pack from the command line.
+
 ### 5.3 Cutout pipeline
 - A second `terrain` pipeline variant: `cullMode = NONE`, with `discard` when `alpha < 0.5` in the card path. Alpha-to-coverage is used when MSAA is on. Card vertices go in a separate index range or buffer for each chunk.
 - The pipeline can be reused later for grass and flowers.

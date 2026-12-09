@@ -5,6 +5,7 @@
 
 #include "../world.h"
 #include "tree_mesher.h"
+#include "tree_textures.h"
 
 namespace {
 
@@ -19,7 +20,13 @@ constexpr float kOccWeight = 0.7f, kClumpWeight = 0.3f;
 
 inline int8_t packNorm(float v) { return (int8_t)std::lround(clampf(v, -1.0f, 1.0f) * 127.0f); }
 
-inline Vertex leafVert(const Vec3& p, const Vec3& n, uint8_t tex) {
+// Material and tint of the tree that owns a stretch of canopy.
+struct CanopyLook {
+    uint8_t layer = TREE_TEX_CANOPY_BROADLEAF;
+    uint8_t tint[3] = {128, 128, 128};
+};
+
+inline Vertex leafVert(const Vec3& p, const Vec3& n, const CanopyLook& look) {
     Vertex v{};
     v.pos[0] = p.x;
     v.pos[1] = p.y;
@@ -27,11 +34,11 @@ inline Vertex leafVert(const Vec3& p, const Vec3& n, uint8_t tex) {
     v.normal[0] = packNorm(n.x);
     v.normal[1] = packNorm(n.y);
     v.normal[2] = packNorm(n.z);
-    v.uv[0] = -1.0f; // same "cap" convention as the per-voxel leaf puffs
-    v.uv[1] = 1.0f;
-    v.blend[2] = 255;
-    v.blend[3] = 255;
-    v.layers[0] = tex;
+    v.blend[0] = look.tint[0];
+    v.blend[1] = look.tint[1];
+    v.blend[2] = look.tint[2];
+    v.layers[0] = look.layer;
+    v.layers[1] = FINISH_TREE;
     return v;
 }
 
@@ -101,6 +108,8 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
     const int NY = (int)std::ceil(((float)(ymax + 2) - gy0) / kStep) + 1;
     auto nodeIndex = [&](int i, int j, int k) { return ((size_t)j * NZ + k) * NX + i; };
     std::vector<float> clump((size_t)NX * NY * NZ, -0.5f);
+    std::vector<int16_t> owner((size_t)NX * NY * NZ, -1); // index into looks
+    std::vector<CanopyLook> looks;
 
     // Clump field from every tree that may reach this neighbourhood.
     std::vector<TreeKey> keys;
@@ -113,6 +122,11 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
     const float gx1 = gx0 + (NX - 1) * kStep, gy1 = gy0 + (NY - 1) * kStep, gz1 = gz0 + (NZ - 1) * kStep;
     for (const TreeKey& key : keys) {
         const TreeSkeleton& t = world.trees.get(key);
+        CanopyLook look;
+        look.layer = treeCanopyLayer(treeSpecies(t.species).canopyTex);
+        for (int c = 0; c < 3; ++c) look.tint[c] = encodeTreeTint(t.leafTint[c] * LEAF_TINT_GAIN);
+        looks.push_back(look);
+        const int16_t lookIndex = (int16_t)(looks.size() - 1);
         if (t.boundsMax.x < gx0 || t.boundsMin.x > gx1 || t.boundsMax.z < gz0 || t.boundsMin.z > gz1 ||
             t.boundsMax.y < gy0 || t.boundsMin.y > gy1)
             continue;
@@ -130,8 +144,11 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
                         float dy = (gy0 + j * kStep - cl.center.y) / cl.radii.y;
                         float dz = (gz0 + k * kStep - cl.center.z) / cl.radii.z;
                         float f = 1.0f - std::sqrt(dx * dx + dy * dy + dz * dz);
-                        float& c = clump[nodeIndex(i, j, k)];
-                        c = std::max(c, f);
+                        size_t n = nodeIndex(i, j, k);
+                        if (f > clump[n] || owner[n] < 0) {
+                            if (f > clump[n]) clump[n] = f;
+                            owner[n] = lookIndex;
+                        }
                     }
         }
     }
@@ -165,7 +182,7 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
         int ka = std::max(k - 1, 0), kb = std::min(k + 1, NZ - 1);
         return Vec3(dens(ib, j, k) - dens(ia, j, k), dens(i, jb, k) - dens(i, ja, k), dens(i, j, kb) - dens(i, j, ka));
     };
-    const uint8_t tex = blockInfo(LEAVES).top;
+    const CanopyLook fallbackLook = looks.empty() ? CanopyLook{} : looks[0];
     const Vec3 origin((float)x0, 0.0f, (float)z0);
     std::unordered_map<size_t, uint32_t> cellVertex;
     static const int corner[8][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}, {0, 0, 1}, {1, 0, 1}, {0, 1, 1}, {1, 1, 1}};
@@ -197,8 +214,18 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
             g += grad(i + corner[c][0], j + corner[c][1], k + corner[c][2]) * w;
         }
         Vec3 p(gx0 + ((float)i + local.x) * kStep, gy0 + ((float)j + local.y) * kStep, gz0 + ((float)k + local.z) * kStep);
+        // The cell corner deepest inside a clump decides whose leaves these are.
+        int16_t who = -1;
+        float best = -1e9f;
+        for (int c = 0; c < 8; ++c) {
+            size_t n = nodeIndex(i + corner[c][0], j + corner[c][1], k + corner[c][2]);
+            if (owner[n] >= 0 && clump[n] > best) {
+                best = clump[n];
+                who = owner[n];
+            }
+        }
         uint32_t v = (uint32_t)verts.size();
-        verts.push_back(leafVert(p - origin, normalize(g * -1.0f), tex));
+        verts.push_back(leafVert(p - origin, normalize(g * -1.0f), who >= 0 ? looks[who] : fallbackLook));
         cellVertex.emplace(key, v);
         if (stats) ++stats->vertices;
         return v;

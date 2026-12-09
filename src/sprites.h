@@ -13,6 +13,7 @@ constexpr int SPRITE_SIZE = 256;
 enum SpriteLayer : uint8_t {
     SPRITE_LEAF = 0, // assets/leaf.png:  one leaf, stem at the bottom
     SPRITE_GRASS,    // assets/grass.png: a tuft of grass seen from above
+    SPRITE_NEEDLE,   // assets/needle.png (optional): a conifer sprig, stem at the bottom
     SPRITE_COUNT
 };
 
@@ -25,3 +26,10 @@ constexpr int MATERIAL_SIZE = 512;
 // Baked TexLayer images followed by generated TexLayer images. Atlases are
 // unpacked before upload so filtering never bleeds across material tiles.
 std::vector<uint8_t> loadMaterialTextures();
+
+// Tree textures for the Baked and Generated packs: TREE_TEX_COUNT baked layers
+// then TREE_TEX_COUNT generated layers (TreeTexLayer order), MATERIAL_SIZE
+// square. Read from assets/baked_trees.png and assets/generated_trees.png
+// (2048x1024, 4x2 tiles); a pack whose atlas is missing gets layers derived
+// from its log and leaf materials in `materials` (loadMaterialTextures()).
+std::vector<uint8_t> loadTreeTextures(const std::vector<uint8_t>& materials);

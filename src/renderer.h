@@ -4,6 +4,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <string>
 #include <vector>
 #include <memory>
 
@@ -72,6 +73,8 @@ public:
                    const std::vector<LineVertex>& worldLines, const std::vector<LineVertex>& hudLines);
 
     void notifyResized() { resized_ = true; }
+    // Saves the next frame drawn to `path` as a PNG (debugging / --screenshot).
+    void requestScreenshot(const std::string& path) { screenshotPath_ = path; }
     void setVsync(bool enabled) {
         vsync_ = enabled;
         resized_ = true; // apply the new presentation mode on the next frame
@@ -122,6 +125,9 @@ private:
     VkImage materialImage_ = VK_NULL_HANDLE;
     VkDeviceMemory materialMemory_ = VK_NULL_HANDLE;
     VkImageView materialView_ = VK_NULL_HANDLE;
+    VkImage treeImage_ = VK_NULL_HANDLE;
+    VkDeviceMemory treeMemory_ = VK_NULL_HANDLE;
+    VkImageView treeView_ = VK_NULL_HANDLE;
     VkSampler materialSampler_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
@@ -143,6 +149,8 @@ private:
     int frame_ = 0;
     uint64_t frameCounter_ = 0;
     bool resized_ = false;
+    std::string screenshotPath_;
+    bool swapchainReadable_ = false;
     bool hasFillModeNonSolid_ = false;
     bool residentTerrain_ = false;
     std::vector<std::shared_ptr<SharedMeshStorage>> pendingResident_;
