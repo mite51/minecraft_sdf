@@ -17,8 +17,20 @@ enum Block : uint8_t {
     CRIMSON_CLOTH,
     GILT,
     AMBER_GLASS,
+    // Generated-tree voxels: drawn from the tree skeleton, never placeable.
+    TREE_WOOD,
+    TREE_LEAF,
     BLOCK_COUNT
 };
+
+// Blocks DIRT..PLACEABLE_END-1 are offered by the build palette.
+constexpr uint8_t PLACEABLE_END = AMBER_GLASS + 1;
+
+inline bool isWoodBlock(uint8_t b) { return b == LOG || b == TREE_WOOD; }
+inline bool isLeafBlock(uint8_t b) { return b == LEAVES || b == TREE_LEAF; }
+inline bool isTreeBlock(uint8_t b) { return b == TREE_WOOD || b == TREE_LEAF; }
+// What the player gets when sampling a block (tree voxels map to the generic ones).
+inline uint8_t placeableBlock(uint8_t b) { return b == TREE_WOOD ? (uint8_t)LOG : (b == TREE_LEAF ? (uint8_t)LEAVES : b); }
 
 enum TexLayer : uint8_t {
     TEX_GRASS_TOP = 0,
@@ -66,6 +78,8 @@ inline const BlockInfo& blockInfo(uint8_t b) {
         {"Crimson cloth", CLOTH_FACE, CLOTH_FACE, CLOTH_FACE, CLOTH_FACE},
         {"Gilt", GILT_FACE, GILT_FACE, GILT_FACE, GILT_FACE},
         {"Amber lantern glass", LAMP_FACE, LAMP_FACE, LAMP_FACE, LAMP_FACE},
+        {"Tree wood", TEX_LOG_TOP, TEX_LOG_SIDE, TEX_LOG_TOP, TEX_LOG_SIDE},
+        {"Tree leaves", TEX_LEAVES, TEX_LEAVES, TEX_LEAVES, TEX_LEAVES},
     };
     return table[b < BLOCK_COUNT ? b : 0];
 }

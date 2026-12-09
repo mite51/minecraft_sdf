@@ -34,6 +34,9 @@ struct TerrainSettings {
     //        which keeps the surface continuous across whole-number heights.
     // false: strict "shorter only" - tops only ever move down.
     bool allowRaise = true;  // changing this requires regenerating the world
+    // Use the original fixed-shape LOG/LEAVES trees instead of the species
+    // trees (A/B comparisons; changing it requires regenerating the world).
+    bool legacyTrees = false;
     float maxTop() const { return allowRaise ? 2.0f : 1.0f; }
 };
 

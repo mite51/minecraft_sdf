@@ -27,6 +27,8 @@ __device__ __forceinline__ uint8_t blockBaseTexture(int mat, float ny) {
         case 11: return (uint8_t)(0x20u | 8u);                    // CRIMSON_CLOTH
         case 12: return (uint8_t)(0x30u | 4u);                    // GILT
         case 13: return (uint8_t)(0x40u | 4u);                    // AMBER_GLASS
+        case 14: return (fabsf(ny) > 0.7f) ? 6u : 5u;             // TREE_WOOD
+        case 15: return 7u;                                       // TREE_LEAF
         default: return 3u;                                       // STONE fallback
     }
 }

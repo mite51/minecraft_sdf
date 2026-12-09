@@ -135,12 +135,12 @@ inline PaletteAction drawSDFPalette(SDFEditor& e, bool expanded, bool captured, 
                     e.finish = Finish(f + 1);
                 }
             } else {
-                const char* materials[BLOCK_COUNT - DIRT];
-                for (int i = DIRT; i < BLOCK_COUNT; ++i)
+                const char* materials[PLACEABLE_END - DIRT];
+                for (int i = DIRT; i < PLACEABLE_END; ++i)
                     materials[i - DIRT] = blockInfo((uint8_t)i).name;
                 int mat = std::max(0, (int)e.material - (int)DIRT);
                 ImGui::SetNextItemWidth(170);
-                if (ImGui::Combo("Material", &mat, materials, BLOCK_COUNT - DIRT)) {
+                if (ImGui::Combo("Material", &mat, materials, PLACEABLE_END - DIRT)) {
                     e.material = (uint8_t)(mat + DIRT);
                     if (SDFPrimitive* sel = e.selectedPrimMutable()) {
                         e.pushUndoSnapshot();

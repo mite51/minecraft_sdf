@@ -322,6 +322,8 @@ int main(int argc, char** argv) {
             app.smokeFrames = 36;
         } else if (arg == "--baseline") {
             app.baseline = true;
+        } else if (arg == "--legacy-trees") {
+            app.world.settings.legacyTrees = true;
         } else if (arg == "--treelab") {
             app.treeLab.open = true;
             app.treeLab.lineup = TreeLab::AllSpecies;
@@ -331,7 +333,7 @@ int main(int argc, char** argv) {
             app.smokeFrames = std::max(1, std::atoi(argv[++i]));
             app.streamSmoke = true;
         } else {
-            std::puts("Options: --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames --treelab");
+            std::puts("Options: --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames --treelab --legacy-trees");
             return 1;
         }
     }
@@ -525,7 +527,7 @@ int main(int argc, char** argv) {
                     if (keyPressedOnce(app, GLFW_KEY_1 + i))
                         e.material = (uint8_t)(DIRT + i);
                 if (app.scroll != 0) {
-                    int n = BLOCK_COUNT - DIRT;
+                    int n = PLACEABLE_END - DIRT;
                     e.material = (uint8_t)(DIRT + (e.material - DIRT + (app.scroll > 0 ? 1 : -1) + n) % n);
                     app.scroll = 0;
                 }
@@ -571,7 +573,7 @@ int main(int argc, char** argv) {
                     e.place(surface);
                 }
                 if (app.middlePressed && hit.hit && hit.material >= DIRT) {
-                    e.material = hit.material;
+                    e.material = placeableBlock(hit.material);
                     e.notice = std::string("Sampled ") + blockInfo(e.material).name;
                 }
             }

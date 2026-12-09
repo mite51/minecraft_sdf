@@ -6,6 +6,8 @@
 #include <atomic>
 
 #include "noise.h"
+#include "trees/tree_placement.h"
+#include "trees/tree_voxelize.h"
 
 // ---------------------------------------------------------------- terrain --
 
@@ -210,7 +212,21 @@ Chunk *World::generate(int cx, int cz) {
             c.shapedY[z * CHUNK_SIZE + x] = (int16_t)s.topY;
         }
 
-    plantTrees(c, settings.allowRaise);
+    if (settings.legacyTrees) {
+        plantTrees(c, settings.allowRaise);
+    } else {
+        // Every tree rooted within TREE_REACH of this chunk may reach into it.
+        std::vector<PlacedTree> placed;
+        placeTrees(x0 - TREE_REACH, z0 - TREE_REACH, x0 + CHUNK_SIZE + TREE_REACH, z0 + CHUNK_SIZE + TREE_REACH,
+                   settings.allowRaise, trees, placed);
+        for (const PlacedTree& p : placed) {
+            const TreeSkeleton& t = trees.get(p.key);
+            if (t.boundsMax.x < (float)x0 || t.boundsMin.x >= (float)(x0 + CHUNK_SIZE) ||
+                t.boundsMax.z < (float)z0 || t.boundsMin.z >= (float)(z0 + CHUNK_SIZE))
+                continue;
+            voxelizeTree(t, c);
+        }
+    }
 
     Chunk *raw = owned.get();
     chunks[chunkKey(cx, cz)] = std::move(owned);

@@ -583,7 +583,7 @@ void SDFLandscape::mesh(const Chunk& chunk, std::vector<Vertex>& outVerts, std::
     m_lastBuildMs = engine.lastTimings().totalMs;
     m_lastTris = (int)(outIndices.size() / 3);
 
-    // Append crisp voxel trees (LOG/LEAVES) that aren't swallowed or carved by any SDF primitive
+    // Append crisp voxel trees (wood/leaf blocks) that aren't swallowed or carved by any SDF primitive
     auto skipTree = [&](float wx, float wy, float wz) -> bool {
         float3 pt = make_float3(wx, wy, wz);
         for (const auto& p : prims) {
@@ -753,8 +753,8 @@ SDFPick SDFLandscape::pick(Vec3 origin, Vec3 dir, float range, bool selectCut) {
             continue;
         }
 
-        // On SDF chunks: check crisp tree voxel hit (LOG/LEAVES)
-        if (vox == LOG || vox == LEAVES) {
+        // On SDF chunks: check crisp tree voxel hit (logs/leaves, placed or generated)
+        if (isWoodBlock(vox) || isLeafBlock(vox)) {
             bool swallowed = false;
             float3 ptC = make_float3(bx + 0.5f, by + 0.5f, bz + 0.5f);
             for (const auto& p : curPrims) {

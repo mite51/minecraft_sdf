@@ -15,7 +15,7 @@ void meshChunk(const World& world, const Chunk& chunk,
                std::vector<Vertex>& outVerts,
                std::vector<uint32_t>& outIndices);
 
-// Append only tree blocks (LOG / LEAVES) in an SDF-affected chunk, skipping any block
+// Append only tree blocks (wood / leaf blocks) in an SDF-affected chunk, skipping any block
 // whose center is swallowed or carved by SDF primitives (skipFn returns true).
 void appendTreesOnly(const World& world, const Chunk& chunk,
                      const std::function<bool(float x, float y, float z)>& skipFn,

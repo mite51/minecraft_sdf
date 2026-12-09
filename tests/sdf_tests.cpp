@@ -5,6 +5,10 @@
 #include "terrain_mining_fixture.h"
 #include "trees/tree_cache.h"
 #include "trees/tree_placement.h"
+#include "trees/tree_voxelize.h"
+#include "terrain_mesh.h"
+#include <chrono>
+#include <set>
 #include "noise.h"
 #include <algorithm>
 #include <tuple>
@@ -170,6 +174,91 @@ int main() {
         CHECK(ratio > 0.8f && ratio < 1.25f, "Tree density should stay close to the old generator");
         for (int i = 0; i < TREE_SPECIES_COUNT; ++i) CHECK(counts[i] > 0, "Every species should appear somewhere");
         std::puts("  [PASS] Tree placement: seamless, banded, spaced, density matches");
+    }
+
+    // 0c. Tree voxelization: every tree's wood is one face-connected piece that
+    //     touches its root; leaves exist; chunks agree whatever order they generate in.
+    {
+        for (int sp = 0; sp < TREE_SPECIES_COUNT; ++sp) {
+            for (uint32_t seed = 1; seed <= 60; ++seed) {
+                TreeBuildOptions opt;
+                opt.forceGiant = seed % 15 == 0 ? 1 : -1;
+                TreeSkeleton t = buildTreeSkeleton(sp, seed, Vec3(0.5f, 40.0f, 0.5f), opt);
+                std::set<std::tuple<int, int, int>> wood;
+                int leaves = 0;
+                forEachTreeVoxel(t, -64, 0, -64, 64, CHUNK_HEIGHT - 1, 64, [&](int x, int y, int z, bool w) {
+                    if (w) wood.insert({x, y, z});
+                    else ++leaves;
+                });
+                CHECK(leaves > 0, "Every tree must produce leaf voxels");
+                if (treeSpecies(sp).form == TreeForm::Bush) {
+                    CHECK(wood.empty(), "Bushes are all leaves (stems are visual only)");
+                    continue;
+                }
+                CHECK(wood.count({0, 40, 0}), "Trunk must occupy the root voxel");
+                // Flood fill from the root voxel through wood only.
+                std::set<std::tuple<int, int, int>> seen{{0, 40, 0}};
+                std::vector<std::tuple<int, int, int>> stack{{0, 40, 0}};
+                static const int nb[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+                while (!stack.empty()) {
+                    auto [x, y, z] = stack.back();
+                    stack.pop_back();
+                    for (auto& d : nb) {
+                        std::tuple<int, int, int> n{x + d[0], y + d[1], z + d[2]};
+                        if (wood.count(n) && seen.insert(n).second) stack.push_back(n);
+                    }
+                }
+                if (seen.size() != wood.size())
+                    std::printf("    %s seed %u: %zu of %zu wood voxels connected\n", treeSpecies(sp).name, seed,
+                                seen.size(), wood.size());
+                CHECK(seen.size() == wood.size(), "Tree wood voxels must be one face-connected piece");
+            }
+        }
+
+        // Generation order must not matter: chunk (1,-19) alone vs. after its neighbours.
+        World a, b;
+        a.generate(1, -19);
+        for (int dz = -1; dz <= 1; ++dz)
+            for (int dx = -1; dx <= 1; ++dx) b.generate(1 + dx, -19 + dz);
+        CHECK(a.find(1, -19)->blocks == b.find(1, -19)->blocks, "Chunk contents must not depend on generation order");
+
+        // Compare against the legacy trees over a 6x6 chunk forest patch south of spawn.
+        auto measure = [&](bool legacy, int& woodN, int& leafN, size_t& tris, int& oldBlocks, double& genMs) {
+            World w;
+            w.settings.legacyTrees = legacy;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int cz = -12; cz <= -5; ++cz)
+                for (int cx = -3; cx <= 4; ++cx) w.generate(cx, cz);
+            genMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 64.0;
+            woodN = leafN = oldBlocks = 0;
+            tris = 0;
+            std::vector<Vertex> v;
+            std::vector<uint32_t> idx;
+            for (int cz = -11; cz <= -6; ++cz)
+                for (int cx = -2; cx <= 3; ++cx) {
+                    const Chunk& c = *w.find(cx, cz);
+                    for (uint8_t blk : c.blocks) {
+                        woodN += blk == TREE_WOOD;
+                        leafN += blk == TREE_LEAF;
+                        oldBlocks += blk == LOG || blk == LEAVES;
+                    }
+                    v.clear();
+                    idx.clear();
+                    TerrainMesh::meshChunk(w, c, v, idx);
+                    tris += idx.size() / 3;
+                }
+        };
+        int nw, nl, nOld, lw, ll, lOld;
+        size_t nTris, lTris;
+        double nMs, lMs;
+        measure(false, nw, nl, nTris, nOld, nMs);
+        measure(true, lw, ll, lTris, lOld, lMs);
+        std::printf("  6x6 chunks: species trees %d wood + %d leaf voxels, %zu tris, gen %.2f ms/chunk\n", nw, nl, nTris, nMs);
+        std::printf("              legacy trees  %d log/leaves blocks,      %zu tris, gen %.2f ms/chunk  (tris x%.2f)\n",
+                    lOld, lTris, lMs, (double)nTris / (double)std::max<size_t>(1, lTris));
+        CHECK(nOld == 0, "Species trees must not emit legacy LOG/LEAVES blocks");
+        CHECK(nw > 0 && nl > 0, "The forest patch should contain generated trees");
+        std::puts("  [PASS] Tree voxelization: connected wood, order-independent chunks");
     }
 
     // 1. Unified Terrain + Ordered CSG (carve hillside, then add stone pillar inside the cavity!)

@@ -545,7 +545,7 @@ void meshChunk(const World& world, const Chunk& chunk,
                     return world.getBlock(wx + nb.dx, y, wz + nb.dz) != AIR;
                 };
 
-                if (b == LOG) {
+                if (isWoodBlock(b)) {
                     bool isRoot = (y == sy + 1 && sy >= 0);
                     float y0 = (float)y;
                     float y1 = (float)(y + 1);
@@ -556,19 +556,19 @@ void meshChunk(const World& world, const Chunk& chunk,
                         y0 = std::min(y0, (float)sy + minH) - 0.08f;
                         rBot = 0.50f; // Gentle organic root flare into sloped terrain
                     }
-                    bool logAbove = (y + 1 < CHUNK_HEIGHT) && (chunk.get(lx, y + 1, lz) == LOG);
-                    bool logBelow = (y > 0) && (chunk.get(lx, y - 1, lz) == LOG);
+                    bool logAbove = (y + 1 < CHUNK_HEIGHT) && isWoodBlock(chunk.get(lx, y + 1, lz));
+                    bool logBelow = (y > 0) && isWoodBlock(chunk.get(lx, y - 1, lz));
                     emitRoundLog(outVerts, outIndices, lx, lz, y0, y1, rBot, rTop, !logAbove, !isRoot && !logBelow && !botCovered);
                     continue;
                 }
 
-                if (b == LEAVES) {
-                    bool buried = (y + 1 < CHUNK_HEIGHT && chunk.get(lx, y + 1, lz) == LEAVES) &&
-                                  (y > 0 && chunk.get(lx, y - 1, lz) == LEAVES) &&
-                                  (world.getBlock(wx + 1, y, wz) == LEAVES) &&
-                                  (world.getBlock(wx - 1, y, wz) == LEAVES) &&
-                                  (world.getBlock(wx, y, wz + 1) == LEAVES) &&
-                                  (world.getBlock(wx, y, wz - 1) == LEAVES);
+                if (isLeafBlock(b)) {
+                    bool buried = (y + 1 < CHUNK_HEIGHT && isLeafBlock(chunk.get(lx, y + 1, lz))) &&
+                                  (y > 0 && isLeafBlock(chunk.get(lx, y - 1, lz))) &&
+                                  isLeafBlock(world.getBlock(wx + 1, y, wz)) &&
+                                  isLeafBlock(world.getBlock(wx - 1, y, wz)) &&
+                                  isLeafBlock(world.getBlock(wx, y, wz + 1)) &&
+                                  isLeafBlock(world.getBlock(wx, y, wz - 1));
                     if (!buried) {
                         emitRoundedLeaves(outVerts, outIndices, lx, y, lz, wx, wz);
                     }
@@ -593,9 +593,11 @@ void appendTreesOnly(const World& world, const Chunk& chunk,
     const int ox = chunk.cx * CHUNK_SIZE;
     const int oz = chunk.cz * CHUNK_SIZE;
 
+    // match: LOG = any wood block, LEAVES = any leaf block.
     auto isBlockAt = [&](int wx, int y, int wz, uint8_t match) -> bool {
         if (y < 0 || y >= CHUNK_HEIGHT) return false;
-        if (world.getBlock(wx, y, wz) != match) return false;
+        uint8_t got = world.getBlock(wx, y, wz);
+        if (match == LOG ? !isWoodBlock(got) : !isLeafBlock(got)) return false;
         if (skipFn && skipFn(wx + 0.5f, y + 0.5f, wz + 0.5f)) return false;
         return true;
     };
@@ -610,10 +612,10 @@ void appendTreesOnly(const World& world, const Chunk& chunk,
 
             for (int y = 0; y < CHUNK_HEIGHT; ++y) {
                 uint8_t b = chunk.get(lx, y, lz);
-                if (b != LOG && b != LEAVES) continue;
+                if (!isWoodBlock(b) && !isLeafBlock(b)) continue;
                 if (skipFn && skipFn(wx + 0.5f, y + 0.5f, wz + 0.5f)) continue;
 
-                if (b == LOG) {
+                if (isWoodBlock(b)) {
                     bool isRoot = (y == sy + 1 && sy >= 0);
                     float y0 = (float)y;
                     float y1 = (float)(y + 1);
