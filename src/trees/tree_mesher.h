@@ -32,3 +32,21 @@ struct TreeMeshStats {
 // (SDF chunks: wood swallowed by an SDF primitive).
 void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bool(float, float, float)>* skip,
                   std::vector<Vertex>& verts, std::vector<uint32_t>& idx, TreeMeshStats* stats = nullptr);
+
+struct CanopyMeshStats {
+    uint32_t vertices = 0, quads = 0;
+};
+
+// Canopy mesher: one merged, rounded leaf surface per chunk instead of a puff
+// per leaf voxel.
+//
+// The surface is the zero level of a density sampled on a half-block grid:
+//     D = 0.7 * (leaf occupancy - 0.5) + 0.3 * clamp(clump field, -0.5, 0.5)
+// where occupancy is the trilinear blend of TREE_LEAF voxels (so mined voxels
+// open holes) and the clump field is the max over nearby trees' clump
+// ellipsoids (so clumps read as rounded puffs with creases between them).
+// Surface nets extracts it; quads are owned by the chunk holding their grid
+// edge and every chunk samples the same world data around its borders, so
+// neighbouring chunks meet without cracks.
+void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<bool(float, float, float)>* skip,
+                    std::vector<Vertex>& verts, std::vector<uint32_t>& idx, CanopyMeshStats* stats = nullptr);

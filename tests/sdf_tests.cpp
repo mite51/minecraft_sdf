@@ -9,6 +9,7 @@
 #include "trees/tree_mesher.h"
 #include "terrain_mesh.h"
 #include <chrono>
+#include <map>
 #include <set>
 #include "noise.h"
 #include <algorithm>
@@ -224,13 +225,20 @@ int main() {
         CHECK(a.find(1, -19)->blocks == b.find(1, -19)->blocks, "Chunk contents must not depend on generation order");
 
         // Compare against the legacy trees over a 6x6 chunk forest patch south of spawn.
-        auto measure = [&](bool legacy, int& woodN, int& leafN, size_t& tris, int& oldBlocks, double& genMs) {
+        // mode 0 = species trees, 1 = legacy trees, 2 = terrain only (trees stripped)
+        auto measure = [&](int mode, int& woodN, int& leafN, size_t& tris, int& oldBlocks, double& genMs) {
             World w;
-            w.settings.legacyTrees = legacy;
+            w.settings.legacyTrees = mode == 1;
             auto t0 = std::chrono::steady_clock::now();
             for (int cz = -12; cz <= -5; ++cz)
                 for (int cx = -3; cx <= 4; ++cx) w.generate(cx, cz);
             genMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 64.0;
+            if (mode == 2)
+                for (auto& kv : w.chunks) {
+                    for (uint8_t& blk : kv.second->blocks)
+                        if (isWoodBlock(blk) || isLeafBlock(blk)) blk = AIR;
+                    kv.second->treeKeys.clear();
+                }
             woodN = leafN = oldBlocks = 0;
             tris = 0;
             std::vector<Vertex> v;
@@ -249,14 +257,17 @@ int main() {
                     tris += idx.size() / 3;
                 }
         };
-        int nw, nl, nOld, lw, ll, lOld;
-        size_t nTris, lTris;
-        double nMs, lMs;
-        measure(false, nw, nl, nTris, nOld, nMs);
-        measure(true, lw, ll, lTris, lOld, lMs);
+        int nw, nl, nOld, lw, ll, lOld, tw, tl, tOld;
+        size_t nTris, lTris, tTris;
+        double nMs, lMs, tMs;
+        measure(0, nw, nl, nTris, nOld, nMs);
+        measure(1, lw, ll, lTris, lOld, lMs);
+        measure(2, tw, tl, tTris, tOld, tMs);
         std::printf("  6x6 chunks: species trees %d wood + %d leaf voxels, %zu tris, gen %.2f ms/chunk\n", nw, nl, nTris, nMs);
         std::printf("              legacy trees  %d log/leaves blocks,      %zu tris, gen %.2f ms/chunk  (tris x%.2f)\n",
                     lOld, lTris, lMs, (double)nTris / (double)std::max<size_t>(1, lTris));
+        std::printf("              terrain only %zu tris -> tree tris: species %zu vs legacy %zu (x%.2f)\n", tTris,
+                    nTris - tTris, lTris - tTris, (double)(nTris - tTris) / (double)std::max<size_t>(1, lTris - tTris));
         CHECK(nOld == 0, "Species trees must not emit legacy LOG/LEAVES blocks");
         CHECK(nw > 0 && nl > 0, "The forest patch should contain generated trees");
         std::puts("  [PASS] Tree voxelization: connected wood, order-independent chunks");
@@ -302,25 +313,102 @@ int main() {
         Chunk& owner = *w.find(vx >> 4, vz >> 4);
 
         bool finite = true;
-        auto bark = [&](TreeMeshStats& st, size_t& tris) {
+        // Side (bark) surface area: cutting wood out must shrink it.
+        auto bark = [&](TreeMeshStats& st, size_t& tris, double& sideArea) {
             std::vector<Vertex> v;
             std::vector<uint32_t> idx;
             emitTreeBark(w, owner, nullptr, v, idx, &st);
             for (const Vertex& vert : v)
                 finite &= std::isfinite(vert.pos[0]) && std::isfinite(vert.pos[1]) && std::isfinite(vert.pos[2]);
             tris = idx.size() / 3;
+            sideArea = 0;
+            for (size_t i = 0; i < idx.size(); i += 3) {
+                if (v[idx[i]].layers[0] != TEX_LOG_SIDE) continue;
+                Vec3 p[3];
+                for (int j = 0; j < 3; ++j) p[j] = Vec3(v[idx[i + j]].pos[0], v[idx[i + j]].pos[1], v[idx[i + j]].pos[2]);
+                sideArea += 0.5 * length(cross(p[1] - p[0], p[2] - p[0]));
+            }
         };
         TreeMeshStats before, after;
         size_t trisBefore, trisAfter;
-        bark(before, trisBefore);
+        double areaBefore, areaAfter;
+        bark(before, trisBefore, areaBefore);
         owner.set(vx & 15, vy, vz & 15, AIR);
-        bark(after, trisAfter);
-        std::printf("  Bark chunk (%d,%d): %u spans %u caps %u twigs (%zu tris); after cutting trunk voxel: %u spans %u caps\n",
-                    owner.cx, owner.cz, before.spans, before.caps, before.twigs, trisBefore, after.spans, after.caps);
+        bark(after, trisAfter, areaAfter);
+        std::printf("  Bark chunk (%d,%d): %u tubes %u caps %u twigs (%zu tris, side area %.1f); cut trunk voxel: %u caps, side area %.1f\n",
+                    owner.cx, owner.cz, before.spans, before.caps, before.twigs, trisBefore, areaBefore, after.caps, areaAfter);
         CHECK(finite, "Bark vertices must be finite");
-        CHECK(after.spans < before.spans, "Mining a trunk voxel must remove its bark span(s)");
+        CHECK(areaAfter < areaBefore - 0.5, "Mining a trunk voxel must remove its bark");
         CHECK(after.caps >= before.caps + 2, "A gap in the trunk must be capped on both sides");
         std::puts("  [PASS] Bark mesher: masked spans, capped cuts, finite geometry");
+    }
+
+    // 0e. Canopy surface: closed across chunk borders, and carving a leaf voxel changes it.
+    {
+        World w;
+        for (int cz = -13; cz <= -4; ++cz)
+            for (int cx = -4; cx <= 5; ++cx) w.generate(cx, cz);
+        struct Tri { Vec3 p[3]; };
+        std::vector<Tri> tris;
+        CanopyMeshStats total;
+        for (int cz = -11; cz <= -6; ++cz)
+            for (int cx = -2; cx <= 3; ++cx) {
+                std::vector<Vertex> v;
+                std::vector<uint32_t> idx;
+                emitTreeCanopy(w, *w.find(cx, cz), nullptr, v, idx, &total);
+                for (size_t i = 0; i < idx.size(); i += 3) {
+                    Tri t;
+                    for (int j = 0; j < 3; ++j) {
+                        const Vertex& vv = v[idx[i + j]];
+                        t.p[j] = Vec3(vv.pos[0] + cx * 16.0f, vv.pos[1], vv.pos[2] + cz * 16.0f);
+                    }
+                    tris.push_back(t);
+                }
+            }
+        // Every edge strictly inside the meshed area must be shared by an even number of triangles.
+        auto q = [](const Vec3& p) {
+            return std::make_tuple((int)std::lround(p.x * 64), (int)std::lround(p.y * 64), (int)std::lround(p.z * 64));
+        };
+        std::map<std::pair<std::tuple<int, int, int>, std::tuple<int, int, int>>, int> edgeUse;
+        for (const Tri& t : tris)
+            for (int e = 0; e < 3; ++e) {
+                auto a = q(t.p[e]), b = q(t.p[(e + 1) % 3]);
+                if (b < a) std::swap(a, b);
+                ++edgeUse[{a, b}];
+            }
+        const float ax0 = -2 * 16 + 2.0f, ax1 = 4 * 16 - 2.0f, az0 = -11 * 16 + 2.0f, az1 = -5 * 16 - 2.0f;
+        int checked = 0, open = 0;
+        for (const Tri& t : tris) {
+            bool inside = true;
+            for (const Vec3& p : t.p) inside &= p.x > ax0 && p.x < ax1 && p.z > az0 && p.z < az1;
+            if (!inside) continue;
+            for (int e = 0; e < 3; ++e) {
+                auto a = q(t.p[e]), b = q(t.p[(e + 1) % 3]);
+                if (b < a) std::swap(a, b);
+                ++checked;
+                if (edgeUse[{a, b}] % 2) ++open;
+            }
+        }
+        std::printf("  Canopy 6x6 chunks: %u verts, %u quads; %d interior edges checked, %d open\n", total.vertices,
+                    total.quads, checked, open);
+        CHECK(checked > 1000, "The patch should contain canopy surface to check");
+        CHECK(open == 0, "Canopy surface must be closed across chunk borders");
+
+        // Carve the leaf voxel nearest the middle of the patch and remesh its chunk.
+        int lx = 0, ly = -1, lz = 0;
+        for (int y = 40; y < 110 && ly < 0; ++y)
+            for (int z = -120; z < -100 && ly < 0; ++z)
+                for (int x = 0; x < 16 && ly < 0; ++x)
+                    if (w.getBlock(x, y, z) == TREE_LEAF && w.getBlock(x, y + 1, z) == AIR) { lx = x; ly = y; lz = z; }
+        CHECK(ly >= 0, "Should find an exposed leaf voxel to carve");
+        Chunk& c = *w.find(lx >> 4, lz >> 4);
+        std::vector<Vertex> v0, v1;
+        std::vector<uint32_t> i0, i1;
+        emitTreeCanopy(w, c, nullptr, v0, i0);
+        c.set(lx & 15, ly, lz & 15, AIR);
+        emitTreeCanopy(w, c, nullptr, v1, i1);
+        CHECK(i0 != i1, "Carving a leaf voxel must change the canopy surface");
+        std::puts("  [PASS] Canopy surface: crack-free across chunks, carves with voxels");
     }
 
     // 1. Unified Terrain + Ordered CSG (carve hillside, then add stone pillar inside the cavity!)
@@ -395,11 +483,11 @@ int main() {
         CHECK(m.rmsSdfError < 0.02f, "RMS SDF error must be tight (< 0.02 blocks)");
 
         // Verify all SDF chunk-local vertices are cleanly clipped to [-0.03, 16.03]
-        // (rounded foliage puffs on border cells may naturally overhang by up to ~0.30 blocks;
+        // (canopy surface vertices of border cells may overhang by up to one 2/3-block grid step;
         // bark tubes belong to the chunk holding their axis voxel, so a trunk may overhang by its radius)
         for (const Vertex& v : verts) {
             bool bark = v.layers[0] == TEX_LOG_SIDE || v.layers[0] == TEX_LOG_TOP;
-            float margin = (v.layers[0] == TEX_LEAVES) ? 0.35f : (bark ? 1.4f : 0.03f);
+            float margin = (v.layers[0] == TEX_LEAVES) ? 0.70f : (bark ? 1.4f : 0.03f);
             CHECK(v.pos[0] >= -margin && v.pos[0] <= 16.0f + margin, "Vertex X clipped within chunk seam bounds");
             CHECK(v.pos[2] >= -margin && v.pos[2] <= 16.0f + margin, "Vertex Z clipped within chunk seam bounds");
         }

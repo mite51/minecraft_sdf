@@ -235,16 +235,26 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
                 }
             }
 
-            for (size_t i = 0; i < spans.size(); ++i) {
-                const Span& sp = spans[i];
-                if (!sp.drawn || !ownedHere(sp.x, sp.z)) continue;
-                Ring a = frames.at(t, s, sp.piece, sp.k0);
-                Ring b = frames.at(t, s, sp.piece, sp.k1);
+            // Runs of drawn spans on the same straight piece, owned here, become
+            // one tube: the voxel cuts only matter where wood is missing.
+            for (size_t i = 0; i < spans.size();) {
+                const Span& first = spans[i];
+                if (!first.drawn || !ownedHere(first.x, first.z)) {
+                    ++i;
+                    continue;
+                }
+                size_t j = i;
+                while (j + 1 < spans.size() && spans[j + 1].drawn && spans[j + 1].piece == first.piece &&
+                       ownedHere(spans[j + 1].x, spans[j + 1].z))
+                    ++j;
+                Ring a = frames.at(t, s, first.piece, first.k0);
+                Ring b = frames.at(t, s, spans[j].piece, spans[j].k1);
                 if (s.kind == SEG_TRUNK && i == 0) a.c.y = std::min(a.c.y, groundMin - 0.15f);
                 w.tube(a, b, sides);
                 if (i > 0 && !spans[i - 1].drawn) w.cap(a, sides, -1.0f);
-                bool last = i + 1 == spans.size();
-                if ((!last && !spans[i + 1].drawn) || (last && s.kind != SEG_ROOT)) w.cap(b, sides, 1.0f);
+                bool last = j + 1 == spans.size();
+                if ((!last && !spans[j + 1].drawn) || (last && s.kind != SEG_ROOT)) w.cap(b, sides, 1.0f);
+                i = j + 1;
             }
         }
     }

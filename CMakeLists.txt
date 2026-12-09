@@ -116,6 +116,7 @@ add_executable(MineCraftSDF
     src/trees/tree_placement.cpp
     src/trees/tree_voxelize.cpp
     src/trees/tree_mesher.cpp
+    src/trees/tree_canopy.cpp
 )
 set_target_properties(MineCraftSDF PROPERTIES OUTPUT_NAME minecraft_sdf)
 add_dependencies(MineCraftSDF shaders)
@@ -176,6 +177,7 @@ if(BUILD_TESTING)
         src/trees/tree_placement.cpp
         src/trees/tree_voxelize.cpp
         src/trees/tree_mesher.cpp
+        src/trees/tree_canopy.cpp
     )
     target_include_directories(SDFTests PRIVATE src)
     target_compile_definitions(SDFTests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)

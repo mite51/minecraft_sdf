@@ -564,6 +564,7 @@ void meshChunk(const World& world, const Chunk& chunk,
                     continue;
                 }
 
+                if (b == TREE_LEAF) continue; // drawn by emitTreeCanopy
                 if (isLeafBlock(b)) {
                     bool buried = (y + 1 < CHUNK_HEIGHT && isLeafBlock(chunk.get(lx, y + 1, lz))) &&
                                   (y > 0 && isLeafBlock(chunk.get(lx, y - 1, lz))) &&
@@ -587,6 +588,7 @@ void meshChunk(const World& world, const Chunk& chunk,
         }
     }
     emitTreeBark(world, chunk, nullptr, outVerts, outIndices);
+    emitTreeCanopy(world, chunk, nullptr, outVerts, outIndices);
 }
 
 void appendTreesOnly(const World& world, const Chunk& chunk,
@@ -616,6 +618,7 @@ void appendTreesOnly(const World& world, const Chunk& chunk,
             for (int y = 0; y < CHUNK_HEIGHT; ++y) {
                 uint8_t b = chunk.get(lx, y, lz);
                 if (!isWoodBlock(b) && !isLeafBlock(b)) continue;
+                if (isTreeBlock(b)) continue; // generated trees: emitTreeBark / emitTreeCanopy
                 if (skipFn && skipFn(wx + 0.5f, y + 0.5f, wz + 0.5f)) continue;
 
                 if (b == TREE_WOOD) continue; // drawn by emitTreeBark
@@ -648,6 +651,7 @@ void appendTreesOnly(const World& world, const Chunk& chunk,
         }
     }
     emitTreeBark(world, chunk, skipFn ? &skipFn : nullptr, outVerts, outIndices);
+    emitTreeCanopy(world, chunk, skipFn ? &skipFn : nullptr, outVerts, outIndices);
 }
 
 } // namespace TerrainMesh

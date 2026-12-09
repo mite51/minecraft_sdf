@@ -1,0 +1,242 @@
+// Canopy surface mesher (see emitTreeCanopy in tree_mesher.h).
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+
+#include "../world.h"
+#include "tree_mesher.h"
+
+namespace {
+
+// Grid spacing (blocks). 2/3 keeps clumps round while costing about half the
+// triangles of a half-block grid. CHUNK_SIZE must be a whole number of steps
+// so every chunk's grid lines up with its neighbours'.
+constexpr float kStep = 2.0f / 3.0f;
+constexpr int kStepsPerChunk = 24;
+constexpr int kNodeMargin = 2;  // grid nodes sampled beyond the chunk on each side
+constexpr int kVoxMargin = 2;   // leaf voxels read beyond the chunk on each side
+constexpr float kOccWeight = 0.7f, kClumpWeight = 0.3f;
+
+inline int8_t packNorm(float v) { return (int8_t)std::lround(clampf(v, -1.0f, 1.0f) * 127.0f); }
+
+inline Vertex leafVert(const Vec3& p, const Vec3& n, uint8_t tex) {
+    Vertex v{};
+    v.pos[0] = p.x;
+    v.pos[1] = p.y;
+    v.pos[2] = p.z;
+    v.normal[0] = packNorm(n.x);
+    v.normal[1] = packNorm(n.y);
+    v.normal[2] = packNorm(n.z);
+    v.uv[0] = -1.0f; // same "cap" convention as the per-voxel leaf puffs
+    v.uv[1] = 1.0f;
+    v.blend[2] = 255;
+    v.blend[3] = 255;
+    v.layers[0] = tex;
+    return v;
+}
+
+// Fast block access to the 3x3 chunks around the one being meshed.
+struct Neighbourhood {
+    const Chunk* c[3][3] = {};
+    int cx, cz;
+    Neighbourhood(const World& w, const Chunk& centre) : cx(centre.cx), cz(centre.cz) {
+        for (int dz = -1; dz <= 1; ++dz)
+            for (int dx = -1; dx <= 1; ++dx) c[dz + 1][dx + 1] = w.find(cx + dx, cz + dz);
+    }
+    uint8_t get(int x, int y, int z) const {
+        if (y < 0 || y >= CHUNK_HEIGHT) return AIR;
+        int dx = (x >> 4) - cx, dz = (z >> 4) - cz;
+        if (dx < -1 || dx > 1 || dz < -1 || dz > 1) return AIR;
+        const Chunk* ch = c[dz + 1][dx + 1];
+        return ch ? ch->get(x & 15, y, z & 15) : (uint8_t)AIR;
+    }
+};
+
+static_assert(kStepsPerChunk * 2 == CHUNK_SIZE * 3, "kStep must tile a chunk exactly");
+
+} // namespace
+
+void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<bool(float, float, float)>* skip,
+                    std::vector<Vertex>& verts, std::vector<uint32_t>& idx, CanopyMeshStats* stats) {
+    const int x0 = chunk.cx * CHUNK_SIZE, z0 = chunk.cz * CHUNK_SIZE;
+    Neighbourhood nb(world, chunk);
+
+    // ---- 1. leaf occupancy around the chunk --------------------------------
+    const int vx0 = x0 - kVoxMargin, vz0 = z0 - kVoxMargin;
+    const int VX = CHUNK_SIZE + 2 * kVoxMargin, VZ = VX;
+    int ymin = CHUNK_HEIGHT, ymax = -1;
+    for (int y = 0; y < CHUNK_HEIGHT; ++y)
+        for (int z = 0; z < VZ; ++z)
+            for (int x = 0; x < VX; ++x)
+                if (nb.get(vx0 + x, y, vz0 + z) == TREE_LEAF) {
+                    ymin = std::min(ymin, y);
+                    ymax = std::max(ymax, y);
+                }
+    if (ymax < 0) return;
+    // Only bother if this chunk's own columns (plus the one-voxel rim its
+    // grid edges can see) hold leaves.
+    bool any = false;
+    for (int y = ymin; y <= ymax && !any; ++y)
+        for (int z = -1; z <= CHUNK_SIZE && !any; ++z)
+            for (int x = -1; x <= CHUNK_SIZE && !any; ++x) any = nb.get(x0 + x, y, z0 + z) == TREE_LEAF;
+    if (!any) return;
+
+    const int vy0 = ymin - 2;
+    const int VY = (ymax + 2) - vy0 + 1;
+    std::vector<uint8_t> occ((size_t)VX * VY * VZ, 0);
+    auto occAt = [&](int x, int y, int z) -> uint8_t& { return occ[((size_t)(y * VZ + z)) * VX + x]; };
+    for (int y = 0; y < VY; ++y)
+        for (int z = 0; z < VZ; ++z)
+            for (int x = 0; x < VX; ++x) {
+                int wx = vx0 + x, wy = vy0 + y, wz = vz0 + z;
+                if (nb.get(wx, wy, wz) != TREE_LEAF) continue;
+                if (skip && (*skip)((float)wx + 0.5f, (float)wy + 0.5f, (float)wz + 0.5f)) continue;
+                occAt(x, y, z) = 1;
+            }
+
+    // ---- 2. sample grid, aligned to world multiples of kStep ----------------
+    const float gx0 = (float)x0 - kNodeMargin * kStep, gz0 = (float)z0 - kNodeMargin * kStep;
+    const float gy0 = std::floor(((float)ymin - 1.0f) / kStep) * kStep;
+    const int NX = kStepsPerChunk + 2 * kNodeMargin + 1, NZ = NX;
+    const int NY = (int)std::ceil(((float)(ymax + 2) - gy0) / kStep) + 1;
+    auto nodeIndex = [&](int i, int j, int k) { return ((size_t)j * NZ + k) * NX + i; };
+    std::vector<float> clump((size_t)NX * NY * NZ, -0.5f);
+
+    // Clump field from every tree that may reach this neighbourhood.
+    std::vector<TreeKey> keys;
+    for (auto& row : nb.c)
+        for (const Chunk* ch : row) {
+            if (!ch) continue;
+            for (const TreeKey& k : ch->treeKeys)
+                if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
+        }
+    const float gx1 = gx0 + (NX - 1) * kStep, gy1 = gy0 + (NY - 1) * kStep, gz1 = gz0 + (NZ - 1) * kStep;
+    for (const TreeKey& key : keys) {
+        const TreeSkeleton& t = world.trees.get(key);
+        if (t.boundsMax.x < gx0 || t.boundsMin.x > gx1 || t.boundsMax.z < gz0 || t.boundsMin.z > gz1 ||
+            t.boundsMax.y < gy0 || t.boundsMin.y > gy1)
+            continue;
+        for (const TreeClump& cl : t.clumps) {
+            int i0 = std::max(0, (int)std::floor((cl.center.x - cl.radii.x - 0.5f - gx0) / kStep));
+            int i1 = std::min(NX - 1, (int)std::ceil((cl.center.x + cl.radii.x + 0.5f - gx0) / kStep));
+            int j0 = std::max(0, (int)std::floor((cl.center.y - cl.radii.y - 0.5f - gy0) / kStep));
+            int j1 = std::min(NY - 1, (int)std::ceil((cl.center.y + cl.radii.y + 0.5f - gy0) / kStep));
+            int k0 = std::max(0, (int)std::floor((cl.center.z - cl.radii.z - 0.5f - gz0) / kStep));
+            int k1 = std::min(NZ - 1, (int)std::ceil((cl.center.z + cl.radii.z + 0.5f - gz0) / kStep));
+            for (int j = j0; j <= j1; ++j)
+                for (int k = k0; k <= k1; ++k)
+                    for (int i = i0; i <= i1; ++i) {
+                        float dx = (gx0 + i * kStep - cl.center.x) / cl.radii.x;
+                        float dy = (gy0 + j * kStep - cl.center.y) / cl.radii.y;
+                        float dz = (gz0 + k * kStep - cl.center.z) / cl.radii.z;
+                        float f = 1.0f - std::sqrt(dx * dx + dy * dy + dz * dz);
+                        float& c = clump[nodeIndex(i, j, k)];
+                        c = std::max(c, f);
+                    }
+        }
+    }
+
+    // Density = blended occupancy (trilinear over voxel centres) + clump shape.
+    std::vector<float> D((size_t)NX * NY * NZ);
+    for (int j = 0; j < NY; ++j)
+        for (int k = 0; k < NZ; ++k)
+            for (int i = 0; i < NX; ++i) {
+                float px = gx0 + i * kStep - 0.5f - (float)vx0;
+                float py = gy0 + j * kStep - 0.5f - (float)vy0;
+                float pz = gz0 + k * kStep - 0.5f - (float)vz0;
+                int bx = (int)std::floor(px), by = (int)std::floor(py), bz = (int)std::floor(pz);
+                float fx = px - (float)bx, fy = py - (float)by, fz = pz - (float)bz;
+                float o = 0;
+                for (int c = 0; c < 8; ++c) {
+                    int ox = bx + (c & 1), oy = by + ((c >> 1) & 1), oz = bz + ((c >> 2) & 1);
+                    if (ox < 0 || oy < 0 || oz < 0 || ox >= VX || oy >= VY || oz >= VZ) continue;
+                    if (!occAt(ox, oy, oz)) continue;
+                    o += ((c & 1) ? fx : 1 - fx) * (((c >> 1) & 1) ? fy : 1 - fy) * (((c >> 2) & 1) ? fz : 1 - fz);
+                }
+                size_t n = nodeIndex(i, j, k);
+                D[n] = kOccWeight * (o - 0.5f) + kClumpWeight * clampf(clump[n], -0.5f, 0.5f);
+            }
+
+    // ---- 3. surface nets --------------------------------------------------
+    auto dens = [&](int i, int j, int k) { return D[nodeIndex(i, j, k)]; };
+    auto grad = [&](int i, int j, int k) {
+        int ia = std::max(i - 1, 0), ib = std::min(i + 1, NX - 1);
+        int ja = std::max(j - 1, 0), jb = std::min(j + 1, NY - 1);
+        int ka = std::max(k - 1, 0), kb = std::min(k + 1, NZ - 1);
+        return Vec3(dens(ib, j, k) - dens(ia, j, k), dens(i, jb, k) - dens(i, ja, k), dens(i, j, kb) - dens(i, j, ka));
+    };
+    const uint8_t tex = blockInfo(LEAVES).top;
+    const Vec3 origin((float)x0, 0.0f, (float)z0);
+    std::unordered_map<size_t, uint32_t> cellVertex;
+    static const int corner[8][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}, {0, 0, 1}, {1, 0, 1}, {0, 1, 1}, {1, 1, 1}};
+    static const int edges[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+
+    // Vertex of cell (i, j, k) (cell spans nodes i..i+1 etc.), made on demand.
+    auto vertexOf = [&](int i, int j, int k) -> uint32_t {
+        size_t key = nodeIndex(i, j, k);
+        auto it = cellVertex.find(key);
+        if (it != cellVertex.end()) return it->second;
+        float d[8];
+        for (int c = 0; c < 8; ++c) d[c] = dens(i + corner[c][0], j + corner[c][1], k + corner[c][2]);
+        Vec3 sum;
+        int cnt = 0;
+        for (auto& e : edges) {
+            float a = d[e[0]], b = d[e[1]];
+            if ((a > 0) == (b > 0)) continue;
+            float t = a / (a - b);
+            Vec3 pa((float)corner[e[0]][0], (float)corner[e[0]][1], (float)corner[e[0]][2]);
+            Vec3 pb((float)corner[e[1]][0], (float)corner[e[1]][1], (float)corner[e[1]][2]);
+            sum += pa + (pb - pa) * t;
+            ++cnt;
+        }
+        Vec3 local = cnt ? sum * (1.0f / (float)cnt) : Vec3(0.5f, 0.5f, 0.5f);
+        Vec3 g;
+        for (int c = 0; c < 8; ++c) {
+            float w = (corner[c][0] ? local.x : 1 - local.x) * (corner[c][1] ? local.y : 1 - local.y) *
+                      (corner[c][2] ? local.z : 1 - local.z);
+            g += grad(i + corner[c][0], j + corner[c][1], k + corner[c][2]) * w;
+        }
+        Vec3 p(gx0 + ((float)i + local.x) * kStep, gy0 + ((float)j + local.y) * kStep, gz0 + ((float)k + local.z) * kStep);
+        uint32_t v = (uint32_t)verts.size();
+        verts.push_back(leafVert(p - origin, normalize(g * -1.0f), tex));
+        cellVertex.emplace(key, v);
+        if (stats) ++stats->vertices;
+        return v;
+    };
+
+    // Grid edges whose start node lies inside this chunk's columns belong to it.
+    const int iOwn0 = kNodeMargin, iOwn1 = kNodeMargin + kStepsPerChunk; // [iOwn0, iOwn1)
+    for (int j = 1; j < NY - 1; ++j)
+        for (int k = iOwn0; k < iOwn1; ++k)
+            for (int i = iOwn0; i < iOwn1; ++i) {
+                float d0 = dens(i, j, k);
+                for (int axis = 0; axis < 3; ++axis) {
+                    int ni = i + (axis == 0), nj = j + (axis == 1), nk = k + (axis == 2);
+                    if (nj >= NY) continue;
+                    float d1 = dens(ni, nj, nk);
+                    if ((d0 > 0) == (d1 > 0)) continue;
+                    // The four cells around the edge.
+                    int c[4][3];
+                    if (axis == 0) {
+                        int t[4][3] = {{i, j - 1, k - 1}, {i, j, k - 1}, {i, j, k}, {i, j - 1, k}};
+                        std::copy(&t[0][0], &t[0][0] + 12, &c[0][0]);
+                    } else if (axis == 1) {
+                        int t[4][3] = {{i - 1, j, k - 1}, {i, j, k - 1}, {i, j, k}, {i - 1, j, k}};
+                        std::copy(&t[0][0], &t[0][0] + 12, &c[0][0]);
+                    } else {
+                        int t[4][3] = {{i - 1, j - 1, k}, {i, j - 1, k}, {i, j, k}, {i - 1, j, k}};
+                        std::copy(&t[0][0], &t[0][0] + 12, &c[0][0]);
+                    }
+                    uint32_t q[4];
+                    for (int n = 0; n < 4; ++n) q[n] = vertexOf(c[n][0], c[n][1], c[n][2]);
+                    // Front faces wind so that cross(b - a, c - a) points out of the leaves.
+                    Vec3 out((float)(axis == 0), (float)(axis == 1), (float)(axis == 2));
+                    if (d0 <= 0) out = out * -1.0f; // inside is at the far end of the edge
+                    auto P = [&](uint32_t v) { return Vec3(verts[v].pos[0], verts[v].pos[1], verts[v].pos[2]); };
+                    Vec3 nrm = cross(P(q[1]) - P(q[0]), P(q[2]) - P(q[0]));
+                    if (dot(nrm, out) > 0) idx.insert(idx.end(), {q[0], q[1], q[2], q[0], q[2], q[3]});
+                    else idx.insert(idx.end(), {q[0], q[2], q[1], q[0], q[3], q[2]});
+                    if (stats) ++stats->quads;
+                }
+            }
+}
