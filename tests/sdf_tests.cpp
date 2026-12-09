@@ -6,6 +6,7 @@
 #include "trees/tree_cache.h"
 #include "trees/tree_placement.h"
 #include "trees/tree_voxelize.h"
+#include "trees/tree_mesher.h"
 #include "terrain_mesh.h"
 #include <chrono>
 #include <set>
@@ -261,6 +262,67 @@ int main() {
         std::puts("  [PASS] Tree voxelization: connected wood, order-independent chunks");
     }
 
+    // 0d. Bark mesher: tubes follow the skeleton, mining a trunk voxel opens a
+    //     capped gap, and every vertex is finite.
+    {
+        World w;
+        for (int cz = -12; cz <= -5; ++cz)
+            for (int cx = -3; cx <= 4; ++cx) w.generate(cx, cz);
+        // A normal (non-giant) broadleaf tree with a tall straight-ish trunk.
+        const TreeSkeleton* pick = nullptr;
+        TreeKey pickKey;
+        for (int cz = -11; cz <= -6 && !pick; ++cz)
+            for (int cx = -2; cx <= 3 && !pick; ++cx)
+                for (const TreeKey& k : w.find(cx, cz)->treeKeys) {
+                    const TreeSkeleton& t = w.trees.get(k);
+                    if (t.giant || treeSpecies(t.species).form != TreeForm::Branching || t.height < 8) continue;
+                    const TreeSegment& trunk = t.segments[0];
+                    if (t.node(trunk, trunk.nodeCount - 1).p.y < t.root.y + 4.5f) continue;
+                    pickKey = k;
+                    pick = &t;
+                    break;
+                }
+        CHECK(pick, "Forest patch should contain a broadleaf tree to test bark on");
+        TreeSkeleton t = *pick; // copy: cache references move as other trees are built
+
+        // Trunk axis voxel 2.5 blocks up.
+        const TreeSegment& trunk = t.segments[0];
+        float wantY = t.root.y + 2.5f;
+        Vec3 axis = t.node(trunk, 0).p;
+        for (uint32_t i = 1; i < trunk.nodeCount; ++i) {
+            const Vec3& a = t.node(trunk, i - 1).p;
+            const Vec3& b = t.node(trunk, i).p;
+            if (b.y >= wantY) {
+                axis = a + (b - a) * ((wantY - a.y) / std::max(b.y - a.y, 1e-4f));
+                break;
+            }
+        }
+        int vx = (int)std::floor(axis.x), vy = (int)std::floor(axis.y), vz = (int)std::floor(axis.z);
+        CHECK(w.getBlock(vx, vy, vz) == TREE_WOOD, "Trunk axis voxel should be tree wood");
+        Chunk& owner = *w.find(vx >> 4, vz >> 4);
+
+        bool finite = true;
+        auto bark = [&](TreeMeshStats& st, size_t& tris) {
+            std::vector<Vertex> v;
+            std::vector<uint32_t> idx;
+            emitTreeBark(w, owner, nullptr, v, idx, &st);
+            for (const Vertex& vert : v)
+                finite &= std::isfinite(vert.pos[0]) && std::isfinite(vert.pos[1]) && std::isfinite(vert.pos[2]);
+            tris = idx.size() / 3;
+        };
+        TreeMeshStats before, after;
+        size_t trisBefore, trisAfter;
+        bark(before, trisBefore);
+        owner.set(vx & 15, vy, vz & 15, AIR);
+        bark(after, trisAfter);
+        std::printf("  Bark chunk (%d,%d): %u spans %u caps %u twigs (%zu tris); after cutting trunk voxel: %u spans %u caps\n",
+                    owner.cx, owner.cz, before.spans, before.caps, before.twigs, trisBefore, after.spans, after.caps);
+        CHECK(finite, "Bark vertices must be finite");
+        CHECK(after.spans < before.spans, "Mining a trunk voxel must remove its bark span(s)");
+        CHECK(after.caps >= before.caps + 2, "A gap in the trunk must be capped on both sides");
+        std::puts("  [PASS] Bark mesher: masked spans, capped cuts, finite geometry");
+    }
+
     // 1. Unified Terrain + Ordered CSG (carve hillside, then add stone pillar inside the cavity!)
     {
         SDFLandscape land;
@@ -333,9 +395,11 @@ int main() {
         CHECK(m.rmsSdfError < 0.02f, "RMS SDF error must be tight (< 0.02 blocks)");
 
         // Verify all SDF chunk-local vertices are cleanly clipped to [-0.03, 16.03]
-        // (rounded foliage puffs on border cells may naturally overhang by up to ~0.30 blocks)
+        // (rounded foliage puffs on border cells may naturally overhang by up to ~0.30 blocks;
+        // bark tubes belong to the chunk holding their axis voxel, so a trunk may overhang by its radius)
         for (const Vertex& v : verts) {
-            float margin = (v.layers[0] == TEX_LEAVES) ? 0.35f : 0.03f;
+            bool bark = v.layers[0] == TEX_LOG_SIDE || v.layers[0] == TEX_LOG_TOP;
+            float margin = (v.layers[0] == TEX_LEAVES) ? 0.35f : (bark ? 1.4f : 0.03f);
             CHECK(v.pos[0] >= -margin && v.pos[0] <= 16.0f + margin, "Vertex X clipped within chunk seam bounds");
             CHECK(v.pos[2] >= -margin && v.pos[2] <= 16.0f + margin, "Vertex Z clipped within chunk seam bounds");
         }

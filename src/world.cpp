@@ -225,6 +225,7 @@ Chunk *World::generate(int cx, int cz) {
                 t.boundsMax.z < (float)z0 || t.boundsMin.z >= (float)(z0 + CHUNK_SIZE))
                 continue;
             voxelizeTree(t, c);
+            c.treeKeys.push_back(p.key);
         }
     }
 

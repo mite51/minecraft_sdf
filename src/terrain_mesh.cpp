@@ -1,4 +1,5 @@
 #include "terrain_mesh.h"
+#include "trees/tree_mesher.h"
 
 #include <algorithm>
 #include <cmath>
@@ -545,7 +546,8 @@ void meshChunk(const World& world, const Chunk& chunk,
                     return world.getBlock(wx + nb.dx, y, wz + nb.dz) != AIR;
                 };
 
-                if (isWoodBlock(b)) {
+                if (b == TREE_WOOD) continue; // drawn by emitTreeBark
+                if (b == LOG) {
                     bool isRoot = (y == sy + 1 && sy >= 0);
                     float y0 = (float)y;
                     float y1 = (float)(y + 1);
@@ -584,6 +586,7 @@ void meshChunk(const World& world, const Chunk& chunk,
             }
         }
     }
+    emitTreeBark(world, chunk, nullptr, outVerts, outIndices);
 }
 
 void appendTreesOnly(const World& world, const Chunk& chunk,
@@ -615,7 +618,8 @@ void appendTreesOnly(const World& world, const Chunk& chunk,
                 if (!isWoodBlock(b) && !isLeafBlock(b)) continue;
                 if (skipFn && skipFn(wx + 0.5f, y + 0.5f, wz + 0.5f)) continue;
 
-                if (isWoodBlock(b)) {
+                if (b == TREE_WOOD) continue; // drawn by emitTreeBark
+                if (b == LOG) {
                     bool isRoot = (y == sy + 1 && sy >= 0);
                     float y0 = (float)y;
                     float y1 = (float)(y + 1);
@@ -643,6 +647,7 @@ void appendTreesOnly(const World& world, const Chunk& chunk,
             }
         }
     }
+    emitTreeBark(world, chunk, skipFn ? &skipFn : nullptr, outVerts, outIndices);
 }
 
 } // namespace TerrainMesh
