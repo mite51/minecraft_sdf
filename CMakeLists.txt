@@ -96,6 +96,7 @@ add_executable(MineCraftSDF
     src/renderer.cpp
     src/sprites.cpp
 )
+set_target_properties(MineCraftSDF PROPERTIES OUTPUT_NAME minecraft_sdf)
 add_dependencies(MineCraftSDF shaders)
 target_include_directories(MineCraftSDF PRIVATE "${SHADER_OUT_DIR}" third_party src)
 target_compile_definitions(MineCraftSDF PRIVATE ASSET_DIR="${CMAKE_SOURCE_DIR}/assets" _CRT_SECURE_NO_WARNINGS NOMINMAX)
