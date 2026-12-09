@@ -3,6 +3,7 @@
 #include "sdf_world.h"
 #include "sdf/SDFEval.cuh"
 #include "terrain_mining_fixture.h"
+#include "trees/tree_cache.h"
 
 #include <cmath>
 #include <cstdio>
@@ -27,6 +28,68 @@ int main() {
         std::puts("  [PASS] Mountain undercut walls in all directions across chunk boundaries");
     } catch(const std::exception& e) {
         std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;
+    }
+
+    // 0. Tree skeletons: deterministic, well-formed, sized as the species says; cache reuses them.
+    {
+        auto same = [](const TreeSkeleton& a, const TreeSkeleton& b) {
+            if (a.nodes.size() != b.nodes.size() || a.segments.size() != b.segments.size() ||
+                a.clumps.size() != b.clumps.size() || a.giant != b.giant || a.height != b.height)
+                return false;
+            for (size_t i = 0; i < a.nodes.size(); ++i)
+                if (a.nodes[i].p.x != b.nodes[i].p.x || a.nodes[i].p.y != b.nodes[i].p.y ||
+                    a.nodes[i].p.z != b.nodes[i].p.z || a.nodes[i].r != b.nodes[i].r)
+                    return false;
+            for (size_t i = 0; i < a.clumps.size(); ++i)
+                if (a.clumps[i].center.x != b.clumps[i].center.x || a.clumps[i].center.y != b.clumps[i].center.y ||
+                    a.clumps[i].radii.x != b.clumps[i].radii.x || a.clumps[i].seed != b.clumps[i].seed)
+                    return false;
+            return true;
+        };
+        const Vec3 root(100.5f, 60.0f, -40.5f);
+        for (int sp = 0; sp < TREE_SPECIES_COUNT; ++sp) {
+            const TreeSpecies& spec = treeSpecies(sp);
+            int giants = 0, distinct = 0;
+            float prevH = -1;
+            for (uint32_t seed = 1; seed <= 200; ++seed) {
+                TreeSkeleton a = buildTreeSkeleton(sp, seed, root);
+                TreeSkeleton b = buildTreeSkeleton(sp, seed, root);
+                CHECK(same(a, b), "Tree skeleton must be deterministic for (species, seed, root)");
+                CHECK(!a.segments.empty() && a.segments[0].parent == -1, "Segment 0 must be the trunk");
+                CHECK(!a.clumps.empty(), "Every tree needs foliage");
+                for (size_t i = 0; i < a.segments.size(); ++i) {
+                    const TreeSegment& s = a.segments[i];
+                    CHECK(s.nodeCount >= 2, "Segments are polylines of at least 2 nodes");
+                    CHECK(s.parent < (int)i, "Parents must come before children");
+                    for (uint32_t n = 0; n < s.nodeCount; ++n)
+                        CHECK(a.node(s, n).r > 0.0f && std::isfinite(a.node(s, n).p.y), "Nodes need a finite position and positive radius");
+                }
+                const TreeRange& hr = a.giant ? spec.giantHeight : spec.height;
+                CHECK(a.height >= hr.lo && a.height <= hr.hi, "Height must come from the species range");
+                CHECK(a.boundsMax.y >= root.y + 0.5f * a.height, "Canopy should reach most of the tree's height");
+                CHECK(a.boundsMax.y <= root.y + 1.6f * a.height + 3.0f, "Canopy must not overshoot the tree's height wildly");
+                giants += a.giant;
+                distinct += (a.height != prevH);
+                prevH = a.height;
+            }
+            CHECK(distinct > 150, "Different seeds should give different trees");
+            if (spec.giantChance == 0.0f) CHECK(giants == 0, "Species without giants must never roll one");
+            std::printf("  %-6s ok: 200 seeds, %d giants\n", spec.name, giants);
+        }
+        TreeBuildOptions force;
+        force.forceGiant = 1;
+        TreeSkeleton giantOak = buildTreeSkeleton(TREE_OAK, 7, root, force);
+        CHECK(giantOak.giant && giantOak.baseRadius >= 0.9f && giantOak.height >= 16.0f, "Forced giant oak must be a 2x2-trunk giant");
+
+        TreeCache cache(8);
+        TreeKey k{TREE_BIRCH, 42, 10, 64, -3};
+        const TreeSkeleton& first = cache.get(k);
+        CHECK(same(first, buildTreeSkeleton(TREE_BIRCH, 42, k.rootPosition())), "Cache must return the same tree as a direct build");
+        cache.get(k);
+        CHECK(cache.builds() == 1 && cache.hits() == 1, "Second get must be a cache hit");
+        for (uint32_t i = 0; i < 20; ++i) cache.get(TreeKey{TREE_OAK, i, 0, 60, 0});
+        CHECK(cache.size() <= 8, "Cache must evict down to its capacity");
+        std::puts("  [PASS] Tree skeletons: deterministic, well-formed, cached");
     }
 
     // 1. Unified Terrain + Ordered CSG (carve hillside, then add stone pillar inside the cavity!)

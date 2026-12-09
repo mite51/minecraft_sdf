@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "blocks.h"
+#include "trees/tree_cache.h"
 #include "vecmath.h"
 
 constexpr int CHUNK_SIZE = 16;
@@ -93,6 +94,10 @@ public:
     ColumnShape columnShape(int x, int z) const;
     // Top-corner heights (relative to y) of the block as it is drawn.
     void blockTopHeights(int x, int y, int z, float out[4]) const;
+
+    // Tree skeletons shared by generation, meshing and felling (const users
+    // such as the mesher may still fill the cache).
+    mutable TreeCache trees;
 
 };
 

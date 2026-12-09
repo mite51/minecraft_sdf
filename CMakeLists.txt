@@ -110,6 +110,9 @@ add_executable(MineCraftSDF
     src/sdf_scenes.cpp
     src/renderer.cpp
     src/sprites.cpp
+    src/trees/tree_species.cpp
+    src/trees/tree_skeleton.cpp
+    src/trees/tree_cache.cpp
 )
 set_target_properties(MineCraftSDF PROPERTIES OUTPUT_NAME minecraft_sdf)
 add_dependencies(MineCraftSDF shaders)
@@ -164,6 +167,9 @@ if(BUILD_TESTING)
         src/sdf_world.cpp
         src/sdf_editor.cpp
         src/sdf_scenes.cpp
+        src/trees/tree_species.cpp
+        src/trees/tree_skeleton.cpp
+        src/trees/tree_cache.cpp
     )
     target_include_directories(SDFTests PRIVATE src)
     target_compile_definitions(SDFTests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)

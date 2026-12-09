@@ -17,6 +17,7 @@
 #include "renderer.h"
 #include "sdf_editor.h"
 #include "sdf_palette.h"
+#include "trees/tree_lab.h"
 #include "sdf_scenes.h"
 #include "sprites.h"
 #include "textures.h"
@@ -29,6 +30,7 @@ struct App {
     GLFWwindow* window = nullptr;
     Renderer renderer;
     SDFEditor editor;
+    TreeLab treeLab;
     World& world = editor.land.terrain;
     bool gpuTerrain = true;
     std::unique_ptr<GpuTerrain> terrainGpu;
@@ -283,7 +285,7 @@ void printControls() {
               "  Right place SDF | Q cycle shape/topper | C cycle CSG op (Add/Cut/Smooth) | G snap grid\n"
               "  R / Shift+R rotate | Ins duplicate | Del remove | 1-8/wheel material | Ctrl+Z/Y undo/redo\n"
               "  I / ` / F1 SDF Inspector & GPU Engine | O / F6 Watchtower & Bridge | Ctrl+S / F5 save | Ctrl+L / F9 load\n"
-              "  F wireframe | T materials | V VSync");
+              "  F wireframe | T materials | V VSync | F2 Tree lab (P places preview at crosshair)");
 }
 
 } // namespace
@@ -320,13 +322,16 @@ int main(int argc, char** argv) {
             app.smokeFrames = 36;
         } else if (arg == "--baseline") {
             app.baseline = true;
+        } else if (arg == "--treelab") {
+            app.treeLab.open = true;
+            app.treeLab.lineup = TreeLab::AllSpecies;
         } else if (arg == "--smoke" && i + 1 < argc) {
             app.smokeFrames = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--stream-smoke" && i + 1 < argc) {
             app.smokeFrames = std::max(1, std::atoi(argv[++i]));
             app.streamSmoke = true;
         } else {
-            std::puts("Options: --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames");
+            std::puts("Options: --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames --treelab");
             return 1;
         }
     }
@@ -406,7 +411,7 @@ int main(int argc, char** argv) {
         if(app.gpuTerrain)app.terrainGpu=std::make_unique<GpuTerrain>((2*app.renderRadius+3)/4+8);
         styleSDFPalette();
         buildOffsets(app);
-        setMouseCapture(app, !app.smokeFrames);
+        setMouseCapture(app, !app.smokeFrames && !app.treeLab.open);
         printControls();
 
         double lastTime = glfwGetTime(), titleTime = 0;
@@ -479,6 +484,10 @@ int main(int argc, char** argv) {
                 inspectorOpen = !inspectorOpen;
                 setMouseCapture(app, !inspectorOpen);
             }
+            if (keyPressedOnce(app, GLFW_KEY_F2) && !e.dragging) {
+                app.treeLab.open = !app.treeLab.open;
+                setMouseCapture(app, !app.treeLab.open);
+            }
             if (!imguiWantsKeyboard) {
                 if (keyPressedOnce(app, GLFW_KEY_F)) app.wireframe = !app.wireframe;
                 if (keyPressedOnce(app, GLFW_KEY_T)) app.materialMode = MaterialMode(((int)app.materialMode + 1) % (int)MaterialMode::Count);
@@ -524,6 +533,18 @@ int main(int argc, char** argv) {
 
             SDFPick hit = e.land.pick(app.camPos, fwd, 45.0f, e.mode == SDFEditor::Build);
             int hover = e.hoverHandle(app.camPos, fwd);
+
+            if (app.treeLab.open) {
+                bool placeKey = !imguiWantsKeyboard && keyPressedOnce(app, GLFW_KEY_P);
+                if (placeKey && app.mouseCaptured && hit.hit) {
+                    app.treeLab.place(hit.position, right);
+                } else if (!app.treeLab.anchored) {
+                    // First open: stand the preview on the ground a little ahead of the camera.
+                    Vec3 ahead = app.camPos + flat * 18.0f;
+                    ahead.y = terrainHeight(ahead.x, ahead.z);
+                    app.treeLab.place(ahead, right);
+                }
+            }
 
             if (app.mouseCaptured) {
                 if (app.leftPressed || (e.mode == SDFEditor::Mine &&
@@ -602,6 +623,10 @@ int main(int argc, char** argv) {
             worldLines.clear();
             hudLines.clear();
             e.buildOverlayLines(hit, app.camPos, fwd, hover, worldLines);
+            if (app.treeLab.open) {
+                app.treeLab.rebuild();
+                app.treeLab.buildLines(worldLines);
+            }
             const float ch = 0.022f;
             addLine(hudLines, Vec3(-ch, 0, 0), Vec3(ch, 0, 0), 1, 1, 1);
             addLine(hudLines, Vec3(0, -ch, 0), Vec3(0, ch, 0), 1, 1, 1);
@@ -621,6 +646,7 @@ int main(int argc, char** argv) {
                 std::string outPath = (assetDirectory().parent_path() / "chunk_export.obj").string();
                 e.notice = e.land.engine.exportLastMeshOBJ(outPath) ? "Exported chunk_export.obj" : "Export failed (no SDF chunk)";
             }
+            app.treeLab.drawUI();
             ImGui::Render();
             app.renderer.drawFrame(fp, items, worldLines, hudLines);
 
