@@ -123,7 +123,7 @@ void plantTrees(Chunk &c, bool allowRaise) {
         for (int gx = gx0; gx <= gx1; ++gx) {
             uint32_t h = hash2i(gx, gz, 977);
             int tx = gx * CELL + 1 + (int)(h % 4), tz = gz * CELL + 1 + (int)((h >> 8) % 4);
-            float forest = smoothstepf(-0.25f, 0.35f, fbm2(tx * 0.012f, tz * 0.012f, 2, 131));
+            float forest = forestDensity((float)tx, (float)tz);
             if ((float)((h >> 16) & 0xFF) / 255.0f > 0.03f + 0.38f * forest)
                 continue;
             SurfaceInfo s = surfaceAt(tx, tz, allowRaise);
@@ -151,6 +151,15 @@ void plantTrees(Chunk &c, bool allowRaise) {
 float terrainHeight(float x, float z) {
     bool mountain;
     return sampleHeight(x, z, mountain);
+}
+
+int grassTopY(int wx, int wz, bool allowRaise) {
+    SurfaceInfo s = surfaceAt(wx, wz, allowRaise);
+    return s.block == GRASS ? s.topY : -1;
+}
+
+float forestDensity(float x, float z) {
+    return smoothstepf(-0.25f, 0.35f, fbm2(x * 0.012f, z * 0.012f, 2, 131));
 }
 
 // ------------------------------------------------------------------ world --

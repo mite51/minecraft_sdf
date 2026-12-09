@@ -625,7 +625,8 @@ int main(int argc, char** argv) {
             e.buildOverlayLines(hit, app.camPos, fwd, hover, worldLines);
             if (app.treeLab.open) {
                 app.treeLab.rebuild();
-                app.treeLab.buildLines(worldLines);
+                app.treeLab.updateWorld(app.camPos, hit.hit, hit.position, app.world.trees, app.world.settings.allowRaise);
+                app.treeLab.buildLines(worldLines, app.world.trees);
             }
             const float ch = 0.022f;
             addLine(hudLines, Vec3(-ch, 0, 0), Vec3(ch, 0, 0), 1, 1, 1);

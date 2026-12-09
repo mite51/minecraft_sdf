@@ -79,6 +79,11 @@ struct Chunk {
 
 // The continuous terrain surface (pure function of position).
 float terrainHeight(float x, float z);
+// Y of the heightmapped top block in column (wx, wz) if it is grass, else -1.
+// Trees and bushes only grow where this is >= 0.
+int grassTopY(int wx, int wz, bool allowRaise);
+// 0..1 woodland density (low-frequency noise); drives how many trees grow.
+float forestDensity(float x, float z);
 
 class World {
 public:

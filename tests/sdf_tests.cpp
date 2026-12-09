@@ -4,6 +4,10 @@
 #include "sdf/SDFEval.cuh"
 #include "terrain_mining_fixture.h"
 #include "trees/tree_cache.h"
+#include "trees/tree_placement.h"
+#include "noise.h"
+#include <algorithm>
+#include <tuple>
 
 #include <cmath>
 #include <cstdio>
@@ -90,6 +94,82 @@ int main() {
         for (uint32_t i = 0; i < 20; ++i) cache.get(TreeKey{TREE_OAK, i, 0, 60, 0});
         CHECK(cache.size() <= 8, "Cache must evict down to its capacity");
         std::puts("  [PASS] Tree skeletons: deterministic, well-formed, cached");
+    }
+
+    // 0b. Tree placement: seamless across areas, species in their altitude bands,
+    //     spacing respected, density close to the old generator, bushes outside crowns.
+    {
+        TreeCache cache;
+        auto sorted = [](std::vector<PlacedTree> v) {
+            std::sort(v.begin(), v.end(), [](const PlacedTree& a, const PlacedTree& b) {
+                return std::tie(a.key.x, a.key.z, a.key.species) < std::tie(b.key.x, b.key.z, b.key.species);
+            });
+            return v;
+        };
+        // Seams: one 64x64 query must equal four 32x32 queries.
+        std::vector<PlacedTree> whole, parts;
+        placeTrees(0, -320, 64, -256, true, cache, whole);
+        for (int qz = 0; qz < 2; ++qz)
+            for (int qx = 0; qx < 2; ++qx)
+                placeTrees(qx * 32, -320 + qz * 32, qx * 32 + 32, -288 + qz * 32, true, cache, parts);
+        whole = sorted(whole);
+        parts = sorted(parts);
+        CHECK(whole.size() == parts.size(), "Placement must not depend on query area (count)");
+        for (size_t i = 0; i < whole.size(); ++i)
+            CHECK(whole[i].key == parts[i].key, "Placement must not depend on query area (trees)");
+
+        // Large area statistics.
+        const int X0 = -512, Z0 = -768, X1 = 512, Z1 = 256;
+        std::vector<PlacedTree> all;
+        placeTrees(X0, Z0, X1, Z1, true, cache, all);
+        int counts[TREE_SPECIES_COUNT] = {}, trees = 0;
+        std::vector<const PlacedTree*> treeList;
+        for (const PlacedTree& p : all) {
+            const TreeSpecies& sp = treeSpecies(p.key.species);
+            ++counts[p.key.species];
+            CHECK((float)p.key.y >= sp.altitude.lo - 3.0f && (float)p.key.y <= sp.altitude.hi + 3.0f,
+                  "Trees must grow inside their species' altitude band");
+            CHECK(grassTopY(p.key.x, p.key.z, true) + 1 == p.key.y, "Trees must stand on grass");
+            if (sp.form != TreeForm::Bush) {
+                ++trees;
+                treeList.push_back(&p);
+            }
+        }
+        // Spacing between surviving trees (bucketed to stay fast).
+        std::unordered_map<uint64_t, std::vector<const PlacedTree*>> grid;
+        auto cellOf = [](int v) { return (int)std::floor((float)v / 16.0f); };
+        for (const PlacedTree* p : treeList) grid[chunkKey(cellOf(p->key.x), cellOf(p->key.z))].push_back(p);
+        for (const PlacedTree* p : treeList) {
+            float sa = treeSpecies(p->key.species).minSpacing * (p->giant ? 1.6f : 1.0f);
+            for (int dz = -1; dz <= 1; ++dz)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    auto it = grid.find(chunkKey(cellOf(p->key.x) + dx, cellOf(p->key.z) + dz));
+                    if (it == grid.end()) continue;
+                    for (const PlacedTree* o : it->second) {
+                        if (o == p) continue;
+                        float sb = treeSpecies(o->key.species).minSpacing * (o->giant ? 1.6f : 1.0f);
+                        float need = std::max(sa, sb);
+                        float ddx = (float)(o->key.x - p->key.x), ddz = (float)(o->key.z - p->key.z);
+                        CHECK(ddx * ddx + ddz * ddz >= need * need - 1e-3f, "Trees must respect species spacing");
+                    }
+                }
+        }
+        // Old generator's tree count over the same area (6-block cells).
+        int oldCount = 0;
+        for (int gz = Z0 / 6; gz < Z1 / 6; ++gz)
+            for (int gx = X0 / 6; gx < X1 / 6; ++gx) {
+                uint32_t h = hash2i(gx, gz, 977);
+                int tx = gx * 6 + 1 + (int)(h % 4), tz = gz * 6 + 1 + (int)((h >> 8) % 4);
+                if ((float)((h >> 16) & 0xFF) / 255.0f > 0.03f + 0.38f * forestDensity((float)tx, (float)tz)) continue;
+                if (grassTopY(tx, tz, true) >= 0) ++oldCount;
+            }
+        float ratio = (float)trees / (float)std::max(1, oldCount);
+        std::printf("  Placement over 1024x1024: %d trees (old generator %d, ratio %.2f), %d bushes\n", trees, oldCount,
+                    ratio, counts[TREE_BUSH]);
+        for (int i = 0; i < TREE_SPECIES_COUNT; ++i) std::printf("    %-6s %d\n", treeSpecies(i).name, counts[i]);
+        CHECK(ratio > 0.8f && ratio < 1.25f, "Tree density should stay close to the old generator");
+        for (int i = 0; i < TREE_SPECIES_COUNT; ++i) CHECK(counts[i] > 0, "Every species should appear somewhere");
+        std::puts("  [PASS] Tree placement: seamless, banded, spaced, density matches");
     }
 
     // 1. Unified Terrain + Ordered CSG (carve hillside, then add stone pillar inside the cavity!)

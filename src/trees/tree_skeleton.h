@@ -59,5 +59,8 @@ struct TreeBuildOptions {
     int forceGiant = -1; // -1 = roll from seed, 0 = never, 1 = always (debug/Tree lab)
 };
 
+// Whether buildTreeSkeleton(species, seed, ...) rolls a giant, without building it.
+bool treeRollsGiant(int species, uint32_t seed);
+
 TreeSkeleton buildTreeSkeleton(int species, uint32_t seed, const Vec3& root,
                                const TreeBuildOptions& opt = TreeBuildOptions());

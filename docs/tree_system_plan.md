@@ -72,7 +72,7 @@ Add two block ids that the player can't place: `TREE_WOOD` and `TREE_LEAF`. Voxe
 - **Two placement layers**:
   - Trees on a jittered 7-block grid, with a species minimum spacing.
   - Bushes on a 4-block grid. A bush is rejected inside a tree's canopy radius and is favoured where `forest` is 0.15–0.45 (forest edges and clearings).
-- Chunk reach: a 20-block giant has a canopy radius of ≤ 8, so each chunk visits cells within **±9 blocks** (today it's ±3). Roots stay analytic through `surfaceAt`, so no other chunk has to exist first.
+- Chunk reach: a 20-block giant oak's crown spreads up to ~11 blocks from the trunk, so each chunk considers trees rooted within **±12 blocks** (`TREE_REACH`; today it's ±3). Roots stay analytic through `surfaceAt`, so no other chunk has to exist first.
 - **Density budget**: keep today's average trees per area. Variety comes from shape, not from more trees.
 
 ## 3. Voxelization (generation time)

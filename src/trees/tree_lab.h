@@ -1,7 +1,9 @@
 // Tree lab: a debug panel for tuning species. Builds skeletons at an anchor
 // point and draws them as overlay lines (trunk/limbs/twigs/roots, radius
 // rings, clump ellipsoids). Toggle with F2; press P while flying to move the
-// anchor to the block under the crosshair.
+// anchor to the block under the crosshair. The "World placement" section
+// overlays the trees the world generator places around the camera and shows
+// the biome and species suitability under the crosshair.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -9,7 +11,9 @@
 #include <vector>
 
 #include "imgui.h"
+#include "../world.h"
 #include "../vertex.h"
+#include "tree_placement.h"
 #include "tree_skeleton.h"
 
 struct TreeLab {
@@ -30,6 +34,13 @@ struct TreeLab {
     Vec3 lineupDir{1, 0, 0};
 
     std::vector<TreeSkeleton> trees;
+
+    // World placement overlay.
+    bool showPlaced = false, placedClumps = false;
+    int placedRadius = 48;
+    std::vector<PlacedTree> placed;
+    bool probeValid = false;
+    TreeBiome probe;
 
     void place(const Vec3& p, const Vec3& right) {
         anchor = p;
@@ -53,8 +64,25 @@ struct TreeLab {
         }
     }
 
-    void buildLines(std::vector<LineVertex>& out) const {
-        for (const TreeSkeleton& t : trees) addTree(t, out);
+    // Refresh the world overlay and the biome probe. `probeHit` is the block
+    // position under the crosshair, if any.
+    void updateWorld(const Vec3& cam, bool probeHit, const Vec3& probePos, TreeCache& cache, bool allowRaise) {
+        placed.clear();
+        if (showPlaced) {
+            int cx = (int)std::floor(cam.x), cz = (int)std::floor(cam.z);
+            placeTrees(cx - placedRadius, cz - placedRadius, cx + placedRadius, cz + placedRadius, allowRaise, cache, placed);
+        }
+        probeValid = probeHit;
+        if (probeHit) {
+            int wx = (int)std::floor(probePos.x), wz = (int)std::floor(probePos.z);
+            int top = grassTopY(wx, wz, allowRaise);
+            probe = sampleTreeBiome(wx, wz, top >= 0 ? top + 1 : (int)std::floor(probePos.y) + 1);
+        }
+    }
+
+    void buildLines(std::vector<LineVertex>& out, TreeCache& cache) const {
+        for (const TreeSkeleton& t : trees) addTree(t, out, showRadii, showClumps, showBounds);
+        for (const PlacedTree& p : placed) addTree(cache.get(p.key), out, false, placedClumps, false);
     }
 
     void drawUI() {
@@ -114,6 +142,42 @@ struct TreeLab {
                                     wood, twig, root, (int)t.clumps.size(), ext.x, ext.y, ext.z);
             }
         }
+
+        if (ImGui::CollapsingHeader("World placement")) {
+            ImGui::Checkbox("Show placed trees", &showPlaced);
+            ImGui::SameLine();
+            ImGui::Checkbox("Clumps##placed", &placedClumps);
+            ImGui::SetNextItemWidth(160);
+            ImGui::SliderInt("Radius", &placedRadius, 16, 128, "%d blocks");
+            if (showPlaced) {
+                int counts[TREE_SPECIES_COUNT] = {}, giants = 0;
+                for (const PlacedTree& p : placed) {
+                    ++counts[p.key.species];
+                    giants += p.giant;
+                }
+                ImGui::Text("%d placed, %d giants", (int)placed.size(), giants);
+                for (int i = 0; i < TREE_SPECIES_COUNT; ++i) {
+                    if (i % 4) ImGui::SameLine();
+                    ImGui::TextDisabled("%s %d", treeSpecies(i).name, counts[i]);
+                }
+            }
+            if (probeValid) {
+                ImGui::Text("Crosshair: temp %.2f  moist %.2f  forest %.2f  y %d", probe.temperature, probe.moisture,
+                            probe.forest, probe.groundY);
+                float best = 1e-3f;
+                for (int i = 0; i < TREE_SPECIES_COUNT; ++i) best = std::max(best, treeSuitability(i, probe));
+                for (int i = 0; i < TREE_SPECIES_COUNT; ++i) {
+                    float v = treeSuitability(i, probe);
+                    char label[32];
+                    std::snprintf(label, sizeof(label), "%.2f", v);
+                    ImGui::ProgressBar(v / best, {120, 0}, label);
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted(treeSpecies(i).name);
+                }
+            } else {
+                ImGui::TextDisabled("Aim at the ground to read the biome.");
+            }
+        }
         ImGui::End();
     }
 
@@ -135,7 +199,8 @@ private:
         }
     }
 
-    void addTree(const TreeSkeleton& t, std::vector<LineVertex>& out) const {
+    static void addTree(const TreeSkeleton& t, std::vector<LineVertex>& out, bool showRadii, bool showClumps,
+                        bool showBounds) {
         static const float kTrunk[3] = {0.62f, 0.40f, 0.20f}, kLimb[3] = {0.90f, 0.58f, 0.25f},
                            kTwig[3] = {0.98f, 0.88f, 0.42f}, kRoot[3] = {0.45f, 0.28f, 0.14f},
                            kBounds[3] = {0.5f, 0.6f, 0.9f};

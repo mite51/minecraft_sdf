@@ -336,6 +336,13 @@ struct Builder {
 
 } // namespace
 
+// The giant roll uses its own stream so forcing it in the Tree lab doesn't
+// reshuffle every other random choice for the same seed.
+bool treeRollsGiant(int species, uint32_t seed) {
+    TreeRng giantRng(seed ^ 0xA511E9B3u);
+    return giantRng.f() < treeSpecies(species).giantChance;
+}
+
 TreeSkeleton buildTreeSkeleton(int species, uint32_t seed, const Vec3& root, const TreeBuildOptions& opt) {
     const TreeSpecies& sp = treeSpecies(species);
     TreeSkeleton t;
@@ -343,11 +350,7 @@ TreeSkeleton buildTreeSkeleton(int species, uint32_t seed, const Vec3& root, con
     t.seed = seed;
     t.root = root;
 
-    // Giant roll uses its own stream so forcing it in the Tree lab doesn't
-    // reshuffle every other random choice for the same seed.
-    TreeRng giantRng(seed ^ 0xA511E9B3u);
-    float roll = giantRng.f();
-    t.giant = opt.forceGiant >= 0 ? (opt.forceGiant == 1 && sp.giantChance > 0) : roll < sp.giantChance;
+    t.giant = opt.forceGiant >= 0 ? (opt.forceGiant == 1 && sp.giantChance > 0) : treeRollsGiant(species, seed);
 
     Builder b(sp, t, seed);
     t.height = t.giant ? b.rng.range(sp.giantHeight) : b.rng.range(sp.height);
