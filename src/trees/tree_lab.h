@@ -17,13 +17,13 @@
 #include "tree_skeleton.h"
 
 struct TreeLab {
-    enum Lineup { Single = 0, Seeds, AllSpecies };
-    enum Giant { GiantAuto = 0, GiantOn, GiantOff };
+    enum Lineup { Single = 0, Seeds, AllSpecies, Ages };
 
     bool open = false;
     int species = TREE_OAK;
     int seed = 1;
-    int giant = GiantAuto;
+    int age = AGE_ADULT;
+    bool allAges = false; // lineup: one tree per age instead of per seed/species
     int lineup = Single;
     int lineupCount = 5;
     float spacing = 14.0f;
@@ -53,14 +53,12 @@ struct TreeLab {
     void rebuild() {
         trees.clear();
         if (!anchored) return;
-        TreeBuildOptions opt;
-        opt.forceGiant = giant == GiantOn ? 1 : (giant == GiantOff ? 0 : -1);
-        int n = lineup == Single ? 1 : (lineup == Seeds ? lineupCount : (int)TREE_SPECIES_COUNT);
+        int n = lineup == Single ? 1 : (lineup == Seeds ? lineupCount : (lineup == Ages ? (int)AGE_COUNT : (int)TREE_SPECIES_COUNT));
         for (int i = 0; i < n; ++i) {
             Vec3 at = anchor + lineupDir * (spacing * ((float)i - 0.5f * (float)(n - 1)));
             int sp = lineup == AllSpecies ? i : species;
             uint32_t sd = (uint32_t)(lineup == Seeds ? seed + i : seed);
-            trees.push_back(buildTreeSkeleton(sp, sd, at, opt));
+            trees.push_back(buildTreeSkeleton(sp, sd, at, lineup == Ages ? i : age));
         }
     }
 
@@ -87,8 +85,8 @@ struct TreeLab {
 
     void drawUI() {
         if (!open) return;
-        static const char* lineups[] = {"Single", "Seed row", "All species"};
-        static const char* giants[] = {"Auto", "Force on", "Force off"};
+        static const char* lineups[] = {"Single", "Seed row", "All species", "All ages"};
+        static const char* ages[] = {"Sapling", "Young", "Adult", "Large"};
         const ImGuiIO& io = ImGui::GetIO();
         ImGui::SetNextWindowPos({io.DisplaySize.x - 16.0f, 16.0f}, ImGuiCond_Always, {1.0f, 0.0f});
         ImGui::SetNextWindowSize({330, 0}, ImGuiCond_Always);
@@ -103,9 +101,9 @@ struct TreeLab {
         ImGui::SameLine();
         if (ImGui::Button("Random")) seed = (int)((uint32_t)ImGui::GetTime() * 2654435761u >> 1) ^ (seed * 7919);
         ImGui::SetNextItemWidth(160);
-        ImGui::Combo("Giant", &giant, giants, 3);
+        ImGui::Combo("Age", &age, ages, AGE_COUNT);
         ImGui::SetNextItemWidth(160);
-        ImGui::Combo("Lineup", &lineup, lineups, 3);
+        ImGui::Combo("Lineup", &lineup, lineups, 4);
         if (lineup == Seeds) {
             ImGui::SetNextItemWidth(160);
             ImGui::SliderInt("Count", &lineupCount, 2, 9);
@@ -136,8 +134,8 @@ struct TreeLab {
                 ImGui::ColorButton("##tint", {t.leafTint[0], t.leafTint[1], t.leafTint[2], 1},
                                    ImGuiColorEditFlags_NoTooltip, {12, 12});
                 ImGui::SameLine();
-                ImGui::Text("%s #%u%s  h %.1f  r %.2f", treeSpecies(t.species).name, t.seed,
-                            t.giant ? " GIANT" : "", t.height, t.baseRadius);
+                ImGui::Text("%s %s #%u  h %.1f  r %.2f", treeAgeName(t.age), treeSpecies(t.species).name, t.seed,
+                            t.height, t.baseRadius);
                 ImGui::TextDisabled("   %d limbs  %d twigs  %d roots  %d clumps  %.0fx%.0fx%.0f",
                                     wood, twig, root, (int)t.clumps.size(), ext.x, ext.y, ext.z);
             }
@@ -150,12 +148,13 @@ struct TreeLab {
             ImGui::SetNextItemWidth(160);
             ImGui::SliderInt("Radius", &placedRadius, 16, 128, "%d blocks");
             if (showPlaced) {
-                int counts[TREE_SPECIES_COUNT] = {}, giants = 0;
+                int counts[TREE_SPECIES_COUNT] = {}, byAge[AGE_COUNT] = {};
                 for (const PlacedTree& p : placed) {
                     ++counts[p.key.species];
-                    giants += p.giant;
+                    ++byAge[p.key.age < AGE_COUNT ? p.key.age : AGE_ADULT];
                 }
-                ImGui::Text("%d placed, %d giants", (int)placed.size(), giants);
+                ImGui::Text("%d placed: %d saplings, %d young, %d adult, %d large", (int)placed.size(),
+                            byAge[AGE_SAPLING], byAge[AGE_YOUNG], byAge[AGE_ADULT], byAge[AGE_LARGE]);
                 for (int i = 0; i < TREE_SPECIES_COUNT; ++i) {
                     if (i % 4) ImGui::SameLine();
                     ImGui::TextDisabled("%s %d", treeSpecies(i).name, counts[i]);

@@ -27,9 +27,14 @@ constexpr int MATERIAL_SIZE = 512;
 // unpacked before upload so filtering never bleeds across material tiles.
 std::vector<uint8_t> loadMaterialTextures();
 
-// Tree textures for the Baked and Generated packs: TREE_TEX_COUNT baked layers
-// then TREE_TEX_COUNT generated layers (TreeTexLayer order), MATERIAL_SIZE
-// square. Read from assets/baked_trees.png and assets/generated_trees.png
-// (2048x1024, 4x2 tiles); a pack whose atlas is missing gets layers derived
-// from its log and leaf materials in `materials` (loadMaterialTextures()).
-std::vector<uint8_t> loadTreeTextures(const std::vector<uint8_t>& materials);
+// The 512px tree texture array (TREE_TEXTURE_ARRAY_LAYERS layers, see
+// tree_textures.h): baked TREE_TEX_COUNT layers, generated TREE_TEX_COUNT
+// layers, then the procedural pack's leaf-card sheets.
+//   * Surface layers come from assets/baked_trees.png / generated_trees.png
+//     (2048x1024, 4x2 tiles); a missing atlas is replaced by layers derived
+//     from that pack's log and leaf materials in `materials`.
+//   * Card sheets come from assets/baked_leafcards.png / generated_leafcards.png
+//     (2048x512, 4 sheets of 2x2 variants, alpha or a flat magenta background);
+//     missing ones, and the procedural pack's, are composed from `sprites`
+//     (loadSprites()).
+std::vector<uint8_t> loadTreeTextures(const std::vector<uint8_t>& materials, const std::vector<uint8_t>& sprites);

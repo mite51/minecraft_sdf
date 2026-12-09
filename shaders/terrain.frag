@@ -13,8 +13,9 @@ layout(set = 0, binding = 0) uniform sampler2DArray blockTextures;
 // (SpriteLayer in src/sprites.h). Colours are stored as authored (sRGB values).
 layout(set = 0, binding = 1) uniform sampler2DArray spriteTextures;
 layout(set = 0, binding = 2) uniform sampler2DArray materialTextures;
-// Tree textures for the baked (layers 0-7) and generated (8-15) packs, in
-// TreeTexLayer order (src/trees/tree_textures.h).
+// Tree textures for the baked (layers 0-11) and generated (12-23) packs, in
+// TreeTexLayer order (src/trees/tree_textures.h), then the procedural pack's
+// four leaf-card sheets (24-27).
 layout(set = 0, binding = 3) uniform sampler2DArray treeTextures;
 
 layout(location = 0) in vec3 vNormal;
@@ -692,6 +693,31 @@ void main() {
         // UVs, canopies the world projection; blend.rgb is the tint.
         style = 0u;
         int tl = int(vLayers.x);
+        if (tl >= 8) {
+            // Leaf card: one 2x2 sheet per family, uv within the variant.
+            uint variant = vLayers.w & 3u;
+            vec2 cuv = (vec2(float(variant & 1u), float(variant >> 1)) + clamp(vUV, vec2(.004), vec2(.996))) * .5;
+            vec4 t;
+            float lod;
+            if (pc.fogColor.a < .5) {
+                t = texture(treeTextures, vec3(cuv, float(24 + tl - 8)));
+                lod = textureQueryLod(treeTextures, cuv).y;
+            } else if (pc.fogColor.a < 1.5) {
+                vec2 q = clamp(vUV, vec2(.001), vec2(.999));
+                t = texture(blockTextures, vec3(q, float(11 + 8 + (tl - 8) * 4 + int(variant))));
+                lod = textureQueryLod(blockTextures, q).y;
+            } else {
+                float offset = pc.fogColor.a < 2.5 ? 0. : 12.;
+                t = texture(treeTextures, vec3(cuv, offset + float(tl)));
+                lod = textureQueryLod(treeTextures, cuv).y;
+            }
+#ifdef CUTOUT
+            // Mips average leaves into the background; boost alpha with
+            // distance so far cards keep their coverage instead of thinning.
+            if (t.a * (1. + .35 * lod) < .5) discard;
+#endif
+            color = t.rgb;
+        } else {
         bool canopy = tl >= 6;
         vec2 tuv = canopy ? uv : vUV;
         float tfw = canopy ? fw : .75*max(length(dFdx(vUV)), length(dFdy(vUV)));
@@ -702,11 +728,12 @@ void main() {
         } else if (pc.fogColor.a < 1.5) {
             color = texture(blockTextures, vec3(tuv, float(11 + tl))).rgb; // after the TEX_COUNT block layers
         } else {
-            float offset = pc.fogColor.a < 2.5 ? 0. : 8.;
+            float offset = pc.fogColor.a < 2.5 ? 0. : 12.;
             vec4 t = texture(treeTextures, vec3(tuv, offset + float(tl)));
             color = t.rgb;
             if (offset == 0.) height = .08 * t.a;
         }
+        } // bark, end grain, canopy
         color *= pow(vBlend.rgb * 2.0, vec3(2.2));
     } else {
     if(finish!=0u) {

@@ -34,7 +34,7 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
                   std::vector<Vertex>& verts, std::vector<uint32_t>& idx, TreeMeshStats* stats = nullptr);
 
 struct CanopyMeshStats {
-    uint32_t vertices = 0, quads = 0;
+    uint32_t vertices = 0, quads = 0, cards = 0;
 };
 
 // Canopy mesher: one merged, rounded leaf surface per chunk instead of a puff
@@ -48,5 +48,9 @@ struct CanopyMeshStats {
 // Surface nets extracts it; quads are owned by the chunk holding their grid
 // edge and every chunk samples the same world data around its borders, so
 // neighbouring chunks meet without cracks.
+//
+// Leaf cards (alpha-cutout quads, see tree_textures.h) sprout from a hashed
+// subset of surface cells owned by this chunk, tilted out of the surface to
+// break up the silhouette; conifer needle sprays droop outward instead.
 void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<bool(float, float, float)>* skip,
                     std::vector<Vertex>& verts, std::vector<uint32_t>& idx, CanopyMeshStats* stats = nullptr);

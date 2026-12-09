@@ -17,14 +17,29 @@ constexpr int kStepsPerChunk = 24;
 constexpr int kNodeMargin = 2;  // grid nodes sampled beyond the chunk on each side
 constexpr int kVoxMargin = 2;   // leaf voxels read beyond the chunk on each side
 constexpr float kOccWeight = 0.7f, kClumpWeight = 0.3f;
+constexpr float kCardChance = 0.32f; // per owned surface cell
 
 inline int8_t packNorm(float v) { return (int8_t)std::lround(clampf(v, -1.0f, 1.0f) * 127.0f); }
 
 // Material and tint of the tree that owns a stretch of canopy.
 struct CanopyLook {
     uint8_t layer = TREE_TEX_CANOPY_BROADLEAF;
+    uint8_t cardLayer = TREE_TEX_CARDS_BROADLEAF;
     uint8_t tint[3] = {128, 128, 128};
 };
+
+inline uint32_t cellHash(int x, int y, int z, uint32_t salt) {
+    uint32_t h = salt * 0x9E3779B1u ^ (uint32_t)x * 0x85EBCA6Bu;
+    h = (h << 13 | h >> 19) ^ (uint32_t)y * 0xC2B2AE35u;
+    h = (h << 11 | h >> 21) ^ (uint32_t)z * 0x27D4EB2Fu;
+    h ^= h >> 15;
+    h *= 0x2C1B3C6Du;
+    h ^= h >> 12;
+    h *= 0x297A2D39u;
+    h ^= h >> 15;
+    return h;
+}
+inline float cellRand(int x, int y, int z, uint32_t salt) { return (float)(cellHash(x, y, z, salt) >> 8) / 16777216.0f; }
 
 inline Vertex leafVert(const Vec3& p, const Vec3& n, const CanopyLook& look) {
     Vertex v{};
@@ -124,6 +139,7 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
         const TreeSkeleton& t = world.trees.get(key);
         CanopyLook look;
         look.layer = treeCanopyLayer(treeSpecies(t.species).canopyTex);
+        look.cardLayer = treeCardLayer(treeSpecies(t.species).leafCards);
         for (int c = 0; c < 3; ++c) look.tint[c] = encodeTreeTint(t.leafTint[c] * LEAF_TINT_GAIN);
         looks.push_back(look);
         const int16_t lookIndex = (int16_t)(looks.size() - 1);
@@ -185,6 +201,8 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
     const CanopyLook fallbackLook = looks.empty() ? CanopyLook{} : looks[0];
     const Vec3 origin((float)x0, 0.0f, (float)z0);
     std::unordered_map<size_t, uint32_t> cellVertex;
+    std::vector<int16_t> vertexLook; // per emitted canopy vertex (offset by firstVertex)
+    const uint32_t firstVertex = (uint32_t)verts.size();
     static const int corner[8][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}, {0, 0, 1}, {1, 0, 1}, {0, 1, 1}, {1, 1, 1}};
     static const int edges[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
 
@@ -226,6 +244,7 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
         }
         uint32_t v = (uint32_t)verts.size();
         verts.push_back(leafVert(p - origin, normalize(g * -1.0f), who >= 0 ? looks[who] : fallbackLook));
+        vertexLook.push_back(who);
         cellVertex.emplace(key, v);
         if (stats) ++stats->vertices;
         return v;
@@ -266,4 +285,70 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
                     if (stats) ++stats->quads;
                 }
             }
+
+    // ---- 4. leaf cards ------------------------------------------------------
+    // Cells are owned by the chunk holding their min corner, so each cell's
+    // card is made exactly once; the hash uses world grid indices so a
+    // remesh, or the neighbour's view of the same cell, agrees.
+    const int giBase = chunk.cx * kStepsPerChunk - kNodeMargin, gkBase = chunk.cz * kStepsPerChunk - kNodeMargin;
+    const int gjBase = (int)std::lround(gy0 / kStep);
+    std::vector<uint32_t> cardIdx;
+    for (const auto& kv : cellVertex) {
+        size_t key = kv.first;
+        int i = (int)(key % NX), k = (int)((key / NX) % NZ), j = (int)(key / ((size_t)NX * NZ));
+        if (i < iOwn0 || i >= iOwn1 || k < iOwn0 || k >= iOwn1) continue;
+        int gi = giBase + i, gj = gjBase + j, gk = gkBase + k;
+        if (cellRand(gi, gj, gk, 1u) >= kCardChance) continue;
+        const uint32_t sv = kv.second;
+        int16_t who = vertexLook[sv - firstVertex];
+        const CanopyLook& look = who >= 0 ? looks[who] : fallbackLook;
+        const Vertex& src = verts[sv];
+        Vec3 p(src.pos[0], src.pos[1], src.pos[2]);
+        Vec3 n = normalize(Vec3(src.normal[0], src.normal[1], src.normal[2]));
+        bool needles = look.cardLayer == TREE_TEX_CARDS_NEEDLE;
+
+        float size = (needles ? 0.55f : 0.38f) + 0.22f * cellRand(gi, gj, gk, 2u); // one leaf / sprig
+        Vec3 up, across;
+        if (needles) {
+            // Sprays droop outward and lie nearly flat, like branch tips.
+            Vec3 h(n.x, 0.0f, n.z);
+            if (length(h) < 0.2f) {
+                float a = 6.2831853f * cellRand(gi, gj, gk, 3u);
+                h = Vec3(std::cos(a), 0.0f, std::sin(a));
+            }
+            h = normalize(h);
+            up = normalize(h * 0.92f + Vec3(0.0f, -0.25f - 0.25f * cellRand(gi, gj, gk, 4u), 0.0f));
+            across = normalize(cross(Vec3(0, 1, 0), h));
+        } else {
+            // Random direction in the surface, then tilted 35-70 degrees out of it.
+            Vec3 e1 = std::fabs(n.y) < 0.9f ? normalize(cross(n, Vec3(0, 1, 0))) : normalize(cross(n, Vec3(1, 0, 0)));
+            Vec3 e2 = cross(n, e1);
+            float a = 6.2831853f * cellRand(gi, gj, gk, 3u);
+            Vec3 b = e1 * std::cos(a) + e2 * std::sin(a);
+            float tilt = 0.61f + 0.61f * cellRand(gi, gj, gk, 4u);
+            up = normalize(b * std::cos(tilt) + n * std::sin(tilt));
+            across = normalize(cross(n, b));
+        }
+        Vec3 base = p - n * 0.05f;
+        Vec3 c0 = base - across * (0.5f * size), c1 = base + across * (0.5f * size);
+        Vec3 c2 = c1 + up * size, c3 = c0 + up * size;
+        uint8_t variant = (uint8_t)(cellHash(gi, gj, gk, 5u) & 3u);
+        bool mirror = (cellHash(gi, gj, gk, 6u) & 4u) != 0;
+        auto card = [&](const Vec3& q, float u, float v) {
+            Vertex cv = leafVert(q, n, look);
+            cv.layers[0] = look.cardLayer;
+            cv.layers[3] = variant;
+            cv.uv[0] = mirror ? 1.0f - u : u;
+            cv.uv[1] = v;
+            return cv;
+        };
+        uint32_t b0 = (uint32_t)verts.size();
+        verts.push_back(card(c0, 0.0f, 1.0f)); // texture row 0 is the top of the sprite
+        verts.push_back(card(c1, 1.0f, 1.0f));
+        verts.push_back(card(c2, 1.0f, 0.0f));
+        verts.push_back(card(c3, 0.0f, 0.0f));
+        cardIdx.insert(cardIdx.end(), {b0, b0 + 1, b0 + 2, b0, b0 + 2, b0 + 3});
+        if (stats) ++stats->cards;
+    }
+    idx.insert(idx.end(), cardIdx.begin(), cardIdx.end());
 }

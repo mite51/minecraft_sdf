@@ -21,6 +21,14 @@ enum class TreeForm : uint8_t {
     Bush,      // no real trunk, a few ball clumps on visual-only stems
 };
 
+// Growth stage. Placement picks it; it scales height, trunk and crown.
+// Large trees (species with largeChance > 0) stand on a 2x2-block trunk.
+enum TreeAge : uint8_t { AGE_SAPLING = 0, AGE_YOUNG, AGE_ADULT, AGE_LARGE, AGE_COUNT };
+inline const char* treeAgeName(int age) {
+    static const char* names[] = {"Sapling", "Young", "Adult", "Large"};
+    return names[(age >= 0 && age < AGE_COUNT) ? age : AGE_ADULT];
+}
+
 // Envelope the canopy is shaped into (scales limb length by height on the tree).
 enum class CanopyShape : uint8_t { Dome, Oval, Clumps, ConeTiers, FlatTop, Ball };
 
@@ -46,11 +54,11 @@ struct TreeSpecies {
     CanopyShape canopy;
 
     // ---- size -------------------------------------------------------------
-    TreeRange height;          // blocks, root to top of the canopy envelope
-    float giantChance;         // 0..1, chance of a rare giant
-    TreeRange giantHeight;
-    TreeRange trunkRadius;     // base radius (blocks) for a normal tree
-    TreeRange giantTrunkRadius;
+    TreeRange height;          // blocks, root to top of the canopy envelope (adult)
+    float largeChance;         // 0..1, chance a main-layer tree is large (2x2 trunk); 0 = never
+    TreeRange largeHeight;
+    TreeRange trunkRadius;     // base radius (blocks) for an adult
+    TreeRange largeTrunkRadius;
     float taper;               // radius at the top of the leader, as a fraction of base
     float lean;                // max lean of the trunk axis (radians)
     float curve;               // lateral S-curve amplitude, fraction of height

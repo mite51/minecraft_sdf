@@ -47,6 +47,9 @@ const uint32_t TERRAIN_VERT[] = {
 const uint32_t TERRAIN_FRAG[] = {
 #include "terrain.frag.inc"
 };
+const uint32_t TERRAIN_CUTOUT_FRAG[] = {
+#include "terrain_cutout.frag.inc"
+};
 const uint32_t LINE_VERT[] = {
 #include "line.vert.inc"
 };
@@ -612,7 +615,7 @@ void Renderer::createTextures(const std::vector<uint8_t>& textures, int texSize,
     si.maxLod = float(materialMips - 1);
     check(vkCreateSampler(device_, &si, nullptr, &materialSampler_), "material sampler");
     // Same size and mip count as the materials, so the material sampler fits.
-    createTextureArray(loadTreeTextures(materials), MATERIAL_SIZE, 2 * TREE_TEX_COUNT, VK_FORMAT_R8G8B8A8_SRGB,
+    createTextureArray(loadTreeTextures(materials, sprites), MATERIAL_SIZE, TREE_TEXTURE_ARRAY_LAYERS, VK_FORMAT_R8G8B8A8_SRGB,
                        treeImage_, treeMemory_, treeView_);
 
     // Binding 0 = classic blocks (+ classic tree layers), 1 = sprites,
@@ -775,6 +778,7 @@ void Renderer::createPipelines() {
 
     VkShaderModule tv = makeShader(TERRAIN_VERT, sizeof(TERRAIN_VERT));
     VkShaderModule tf = makeShader(TERRAIN_FRAG, sizeof(TERRAIN_FRAG));
+    VkShaderModule tc = makeShader(TERRAIN_CUTOUT_FRAG, sizeof(TERRAIN_CUTOUT_FRAG));
     VkShaderModule lv = makeShader(LINE_VERT, sizeof(LINE_VERT));
     VkShaderModule lf = makeShader(LINE_FRAG, sizeof(LINE_FRAG));
 
@@ -788,6 +792,8 @@ void Renderer::createPipelines() {
     };
     terrainPipeline_ = build(tv, tf, tb, ta, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL,
                              VK_CULL_MODE_BACK_BIT, terrainLayout_);
+    cutoutPipeline_ = build(tv, tc, tb, ta, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL,
+                            VK_CULL_MODE_NONE, terrainLayout_);
     if (hasFillModeNonSolid_)
         wireframePipeline_ = build(tv, tf, tb, ta, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_LINE,
                                    VK_CULL_MODE_BACK_BIT, terrainLayout_);
@@ -801,6 +807,7 @@ void Renderer::createPipelines() {
 
     vkDestroyShaderModule(device_, tv, nullptr);
     vkDestroyShaderModule(device_, tf, nullptr);
+    vkDestroyShaderModule(device_, tc, nullptr);
     vkDestroyShaderModule(device_, lv, nullptr);
     vkDestroyShaderModule(device_, lf, nullptr);
 }
@@ -956,8 +963,18 @@ void Renderer::publishResidentBatch(const ResidentMeshBatch& batch) {
     pendingResident_.push_back(batch.storage);
 }
 
-Mesh* Renderer::createMesh(const std::vector<Vertex>& vertices, const std::vector<uint32_t>& indices) {
-    if (vertices.empty() || indices.empty()) return nullptr;
+Mesh* Renderer::createMesh(const std::vector<Vertex>& vertices, const std::vector<uint32_t>& sourceIndices) {
+    if (vertices.empty() || sourceIndices.empty()) return nullptr;
+    // Leaf-card triangles go last so they can be drawn with the cutout pipeline.
+    std::vector<uint32_t> indices;
+    indices.reserve(sourceIndices.size());
+    std::vector<uint32_t> cards;
+    for (size_t i = 0; i + 2 < sourceIndices.size(); i += 3) {
+        auto& dst = isTreeCardVertex(vertices[sourceIndices[i]]) ? cards : indices;
+        dst.insert(dst.end(), sourceIndices.begin() + (std::ptrdiff_t)i, sourceIndices.begin() + (std::ptrdiff_t)i + 3);
+    }
+    const uint32_t opaqueCount = (uint32_t)indices.size();
+    indices.insert(indices.end(), cards.begin(), cards.end());
     VkDeviceSize vbytes = vertices.size() * sizeof(Vertex);
     VkDeviceSize ibytes = indices.size() * sizeof(uint32_t);
     VkDeviceSize total = vbytes + ibytes;
@@ -974,7 +991,8 @@ Mesh* Renderer::createMesh(const std::vector<Vertex>& vertices, const std::vecto
 
     Mesh* m = new Mesh();
     m->indexOffset = vbytes; // sizeof(Vertex) is a multiple of 4, so indices stay aligned
-    m->indexCount = (uint32_t)indices.size();
+    m->indexCount = opaqueCount;
+    m->cutoutIndexCount = (uint32_t)cards.size();
     createBuffer(total, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, m->buffer, m->memory);
 
@@ -1166,7 +1184,19 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
         VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &item.mesh->buffer, &zero);
         vkCmdBindIndexBuffer(cmd, item.mesh->buffer, item.mesh->indexOffset, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, item.mesh->indexCount, 1, 0, 0, 0);
+        if (item.mesh->indexCount) vkCmdDrawIndexed(cmd, item.mesh->indexCount, 1, 0, 0, 0);
+    }
+    // Leaf cards: same push constants, double-sided with alpha test. The
+    // wireframe view keeps them in the wireframe pipeline.
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wire ? wireframePipeline_ : cutoutPipeline_);
+    for (const DrawItem& item : items) {
+        if (!item.mesh->cutoutIndexCount) continue;
+        float offset[4] = {item.offset.x, item.offset.y, item.offset.z, 0.0f};
+        vkCmdPushConstants(cmd, terrainLayout_, stages, offsetof(TerrainPush, chunkOffset), sizeof(offset), offset);
+        VkDeviceSize zero = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &item.mesh->buffer, &zero);
+        vkCmdBindIndexBuffer(cmd, item.mesh->buffer, item.mesh->indexOffset, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, item.mesh->cutoutIndexCount, 1, item.mesh->indexCount, 0, 0);
     }
 
     // Block outline (world space) and crosshair (screen space).
@@ -1279,6 +1309,7 @@ void Renderer::shutdown() {
         vkFreeMemory(device_, lineMemory_[i], nullptr);
     }
     vkDestroyPipeline(device_, terrainPipeline_, nullptr);
+    vkDestroyPipeline(device_, cutoutPipeline_, nullptr);
     if (wireframePipeline_) vkDestroyPipeline(device_, wireframePipeline_, nullptr);
     vkDestroyPipeline(device_, linePipeline_, nullptr);
     vkDestroyPipelineLayout(device_, terrainLayout_, nullptr);

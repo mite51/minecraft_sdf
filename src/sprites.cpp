@@ -259,28 +259,177 @@ void deriveTreeLayers(const uint8_t* logSide, const uint8_t* logTop, const uint8
 
 } // namespace
 
-std::vector<uint8_t> loadTreeTextures(const std::vector<uint8_t>& materials) {
+namespace {
+
+// Bilinear RGBA sample of a SPRITE_SIZE sprite at (u, v) in 0..1; transparent outside.
+void sampleSprite(const uint8_t* spr, float u, float v, float out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    if (u <= 0 || v <= 0 || u >= 1 || v >= 1) return;
+    float fx = u * SPRITE_SIZE - 0.5f, fy = v * SPRITE_SIZE - 0.5f;
+    int x0 = (int)std::floor(fx), y0 = (int)std::floor(fy);
+    float tx = fx - x0, ty = fy - y0;
+    for (int k = 0; k < 4; ++k) {
+        int x = std::clamp(x0 + (k & 1), 0, SPRITE_SIZE - 1), y = std::clamp(y0 + (k >> 1), 0, SPRITE_SIZE - 1);
+        float w = ((k & 1) ? tx : 1 - tx) * ((k >> 1) ? ty : 1 - ty);
+        const uint8_t* p = spr + ((size_t)y * SPRITE_SIZE + x) * 4;
+        float a = p[3] / 255.0f * w;
+        for (int c = 0; c < 3; ++c) out[c] += p[c] / 255.0f * a; // premultiplied
+        out[3] += a;
+    }
+}
+
+// One 512px card sheet: four 256px variants, each a single leaf (or needle
+// sprig) stamped from the sprites, made light and nearly grey so the tree
+// tint supplies the hue.
+void composeCardSheet(int sheet, const std::vector<uint8_t>& sprites, uint8_t* out) {
+    const int N = MATERIAL_SIZE, Q = N / 2;
+    const size_t spriteBytes = (size_t)SPRITE_SIZE * SPRITE_SIZE * 4;
+    const uint8_t* leaf = sprites.data() + spriteBytes * SPRITE_LEAF;
+    const uint8_t* needle = sprites.data() + spriteBytes * SPRITE_NEEDLE;
+    std::vector<float> img((size_t)N * N * 4, 0.0f); // premultiplied
+    auto over = [&](int x, int y, const float src[4]) {
+        if (x < 0 || y < 0 || x >= N || y >= N || src[3] <= 0) return;
+        float* d = &img[((size_t)y * N + x) * 4];
+        for (int c = 0; c < 4; ++c) d[c] = src[c] + d[c] * (1 - src[3]);
+    };
+    // Stamp a sprite of side `size` px with its stem (bottom middle) at (sx, sy), pointing along angle `ang` (0 = up).
+    auto stamp = [&](const uint8_t* spr, float sx, float sy, float size, float ang, bool mirror, int qx, int qy) {
+        float ca = std::cos(ang), sa = std::sin(ang);
+        int r = (int)size + 2;
+        for (int y = (int)sy - r; y <= (int)sy + r; ++y)
+            for (int x = (int)sx - r; x <= (int)sx + r; ++x) {
+                if (x < qx || y < qy || x >= qx + Q || y >= qy + Q) continue; // stay in the variant's quadrant
+                float dx = x + 0.5f - sx, dy = y + 0.5f - sy;
+                // Into sprite space: up the sprite = -y.
+                float lx = dx * ca + dy * sa, ly = -dx * sa + dy * ca;
+                float u = lx / size + 0.5f, v = 1.0f + ly / size;
+                if (mirror) u = 1.0f - u;
+                float c[4];
+                sampleSprite(spr, u, v, c);
+                over(x, y, c);
+            }
+    };
+    auto rnd = [&](int a, int b) { return hash01(a, b, 900u + (uint32_t)sheet); };
+    for (int var = 0; var < TREE_CARD_VARIANTS; ++var) {
+        const int qx = (var & 1) * Q, qy = (var >> 1) * Q;
+        const float baseX = qx + Q * 0.5f, baseY = qy + Q * 0.97f;
+        // One leaf (or one needle sprig) per variant, stem at the bottom middle,
+        // each variant leaning and sized a little differently.
+        float ang = 0.35f * (rnd(var, 1) - 0.5f);
+        float size = Q * (sheet == CARDS_BIRCH ? 0.80f : 0.92f) * (0.92f + 0.08f * rnd(var, 2));
+        stamp(sheet == CARDS_NEEDLE ? needle : leaf, baseX, baseY, size, ang, (var & 1) != 0, qx, qy);
+    }
+    // Un-premultiply, neutralise colour, brighten to the tint's expected average.
+    double lumSum = 0, wSum = 0;
+    for (size_t i = 0; i < (size_t)N * N; ++i) {
+        float a = img[i * 4 + 3];
+        if (a < 0.5f) continue;
+        float r = img[i * 4] / a, g = img[i * 4 + 1] / a, b = img[i * 4 + 2] / a;
+        lumSum += 0.30f * r + 0.59f * g + 0.11f * b;
+        wSum += 1;
+    }
+    float gain = (1.0f / LEAF_TINT_GAIN) / (float)std::max(lumSum / std::max(wSum, 1.0), 0.05);
+    float avg[3] = {0, 0, 0};
+    double n = 0;
+    for (size_t i = 0; i < (size_t)N * N; ++i) {
+        float a = img[i * 4 + 3];
+        uint8_t* o = out + i * 4;
+        if (a <= 0.0f) {
+            o[3] = 0;
+            continue;
+        }
+        float r = img[i * 4] / a, g = img[i * 4 + 1] / a, b = img[i * 4 + 2] / a;
+        float l = 0.30f * r + 0.59f * g + 0.11f * b;
+        float k = sheet == CARDS_MAPLE ? 0.15f : 0.30f; // maple tints vary most, so keep it greyest
+        float rr = (l + k * (r - l)) * gain, gg = (l + k * (g - l)) * gain, bb = (l + k * (b - l)) * gain;
+        o[0] = to8(rr);
+        o[1] = to8(gg);
+        o[2] = to8(bb);
+        o[3] = to8(a);
+        if (a > 0.5f) {
+            avg[0] += rr;
+            avg[1] += gg;
+            avg[2] += bb;
+            n += 1;
+        }
+    }
+    // Transparent texels take the average leaf colour, so mips fade to leaf
+    // rather than to black around the edges.
+    for (size_t i = 0; i < (size_t)N * N; ++i)
+        if (out[i * 4 + 3] == 0)
+            for (int c = 0; c < 3; ++c) out[i * 4 + c] = to8(n > 0 ? avg[c] / (float)n : 0.5f);
+}
+
+// Cuts a card atlas tile out of `px`; a flat magenta background is keyed to
+// alpha (with the magenta spill removed) unless the image already has alpha.
+void unpackCardSheet(const stbi_uc* px, int w, int tile, bool key, uint8_t* out) {
+    const int N = MATERIAL_SIZE;
+    for (int y = 0; y < N; ++y)
+        for (int x = 0; x < N; ++x) {
+            const stbi_uc* s = px + ((size_t)y * w + (size_t)tile * N + x) * 4;
+            uint8_t* o = out + ((size_t)y * N + x) * 4;
+            if (!key) {
+                std::memcpy(o, s, 4);
+                continue;
+            }
+            float r = s[0] / 255.0f, g = s[1] / 255.0f, b = s[2] / 255.0f;
+            // Magenta-ness: how far green sits below red and blue.
+            float m = std::clamp((std::min(r, b) - g) * 1.6f, 0.0f, 1.0f);
+            float a = 1.0f - m;
+            float rr = r, gg = g, bb = b;
+            if (a > 0.0f && a < 1.0f) {
+                rr = std::clamp((r - m) / a, 0.0f, 1.0f);
+                bb = std::clamp((b - m) / a, 0.0f, 1.0f);
+            }
+            o[0] = to8(rr);
+            o[1] = to8(gg);
+            o[2] = to8(bb);
+            o[3] = to8(a);
+        }
+}
+
+} // namespace
+
+std::vector<uint8_t> loadTreeTextures(const std::vector<uint8_t>& materials, const std::vector<uint8_t>& sprites) {
     const char* files[] = {"baked_trees.png", "generated_trees.png"};
+    const char* cardFiles[] = {"baked_leafcards.png", "generated_leafcards.png"};
     const size_t layerBytes = (size_t)MATERIAL_SIZE * MATERIAL_SIZE * 4;
-    std::vector<uint8_t> data(2 * TREE_TEX_COUNT * layerBytes);
+    std::vector<uint8_t> data((size_t)TREE_TEXTURE_ARRAY_LAYERS * layerBytes);
+    // Sprite-composed card sheets: the procedural pack's, and the stand-ins.
+    std::vector<uint8_t> composed((size_t)CARDS_COUNT * layerBytes);
+    for (int sheet = 0; sheet < CARDS_COUNT; ++sheet) composeCardSheet(sheet, sprites, composed.data() + sheet * layerBytes);
+    std::memcpy(data.data() + (size_t)TREE_PROCEDURAL_CARDS_BASE * layerBytes, composed.data(), composed.size());
+
     for (int pack = 0; pack < 2; ++pack) {
         uint8_t* out = data.data() + (size_t)pack * TREE_TEX_COUNT * layerBytes;
         int w = 0, h = 0;
         stbi_uc* px = openSprite(files[pack], w, h);
         if (px && w == 4 * MATERIAL_SIZE && h == 2 * MATERIAL_SIZE) {
-            for (int l = 0; l < TREE_TEX_COUNT; ++l)
+            for (int l = 0; l < TREE_TEX_CARDS_BROADLEAF; ++l)
                 for (int y = 0; y < MATERIAL_SIZE; ++y)
                     std::memcpy(out + l * layerBytes + (size_t)y * MATERIAL_SIZE * 4,
                                 px + (((size_t)(l / 4) * MATERIAL_SIZE + y) * w + (size_t)(l % 4) * MATERIAL_SIZE) * 4,
                                 (size_t)MATERIAL_SIZE * 4);
-            stbi_image_free(px);
-            continue;
+        } else {
+            if (px) std::fprintf(stderr, "Warning: assets/%s is not 2048x1024; ignoring it.\n", files[pack]);
+            const uint8_t* mats = materials.data() + (size_t)pack * TEX_COUNT * layerBytes;
+            deriveTreeLayers(mats + TEX_LOG_SIDE * layerBytes, mats + TEX_LOG_TOP * layerBytes,
+                             mats + TEX_LEAVES * layerBytes, out);
         }
-        if (px) std::fprintf(stderr, "Warning: assets/%s is not 2048x1024; ignoring it.\n", files[pack]);
         stbi_image_free(px);
-        const uint8_t* mats = materials.data() + (size_t)pack * TEX_COUNT * layerBytes;
-        deriveTreeLayers(mats + TEX_LOG_SIDE * layerBytes, mats + TEX_LOG_TOP * layerBytes, mats + TEX_LEAVES * layerBytes,
-                         out);
+
+        uint8_t* cards = out + (size_t)TREE_TEX_CARDS_BROADLEAF * layerBytes;
+        px = openSprite(cardFiles[pack], w, h);
+        if (px && w == 4 * MATERIAL_SIZE && h == MATERIAL_SIZE) {
+            bool hasAlpha = false;
+            for (size_t i = 0; i < (size_t)w * h && !hasAlpha; ++i) hasAlpha = px[i * 4 + 3] < 250;
+            for (int sheet = 0; sheet < CARDS_COUNT; ++sheet)
+                unpackCardSheet(px, w, sheet, !hasAlpha, cards + sheet * layerBytes);
+        } else {
+            if (px) std::fprintf(stderr, "Warning: assets/%s is not 2048x512; ignoring it.\n", cardFiles[pack]);
+            std::memcpy(cards, composed.data(), composed.size());
+        }
+        stbi_image_free(px);
     }
     return data;
 }

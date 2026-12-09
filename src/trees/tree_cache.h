@@ -12,9 +12,11 @@ struct TreeKey {
     uint8_t species = 0;
     uint32_t seed = 0;
     int x = 0, y = 0, z = 0; // root block: the trunk stands on the centre of (x, z) at height y
+                             // (a large tree's 2x2 trunk covers x..x+1, z..z+1)
+    uint8_t age = AGE_ADULT;
 
     bool operator==(const TreeKey& o) const {
-        return species == o.species && seed == o.seed && x == o.x && y == o.y && z == o.z;
+        return species == o.species && seed == o.seed && x == o.x && y == o.y && z == o.z && age == o.age;
     }
     Vec3 rootPosition() const { return Vec3((float)x + 0.5f, (float)y, (float)z + 0.5f); }
 };

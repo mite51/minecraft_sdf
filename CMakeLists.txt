@@ -44,6 +44,15 @@ foreach(shader terrain.vert terrain.frag line.vert line.frag)
         VERBATIM)
     list(APPEND SHADER_OUTPUTS "${out}")
 endforeach()
+# Leaf cards: the terrain fragment shader with the alpha test compiled in.
+set(cutout_out "${SHADER_OUT_DIR}/terrain_cutout.frag.inc")
+add_custom_command(
+    OUTPUT "${cutout_out}"
+    COMMAND "${GLSLC_EXECUTABLE}" -O -mfmt=num -DCUTOUT "${CMAKE_SOURCE_DIR}/shaders/terrain.frag" -o "${cutout_out}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/shaders/terrain.frag"
+    COMMENT "Compiling shader terrain.frag (CUTOUT)"
+    VERBATIM)
+list(APPEND SHADER_OUTPUTS "${cutout_out}")
 add_custom_target(shaders DEPENDS ${SHADER_OUTPUTS})
 
 # ---- CUDA Adaptive SDF Engine Static Library ---------------------------------

@@ -156,6 +156,141 @@ struct BarkWriter {
     }
 };
 
+// A flat polygon (triangle fan from p[0]) wound to face along `n`.
+void flatFan(BarkWriter& w, const Vec3* p, const float (*uv)[2], int count, const Vec3& n, uint8_t layer) {
+    uint32_t base = (uint32_t)w.verts.size();
+    for (int i = 0; i < count; ++i) w.verts.push_back(barkVert(p[i] - w.origin, n, uv[i][0], uv[i][1], layer, w.tint));
+    Vec3 fn = cross(p[1] - p[0], p[2] - p[0]);
+    bool flip = dot(fn, n) < 0;
+    for (int i = 1; i + 1 < count; ++i) {
+        if (flip) w.idx.insert(w.idx.end(), {base, base + (uint32_t)i + 1, base + (uint32_t)i});
+        else w.idx.insert(w.idx.end(), {base, base + (uint32_t)i, base + (uint32_t)i + 1});
+    }
+}
+
+constexpr int kSquareSub = 4; // arc pieces per quarter-wedge
+
+// A large tree's 2x2 trunk (TreeSegment::square): a vertical axis on a block
+// corner, drawn as four quarter-wedges, one per block column. A quarter is
+// drawn over every run of levels whose block in its column is still wood;
+// faces left open by a missing neighbour (the quarter beside, above or
+// below) are closed with cut wood, so mining one block opens exactly it.
+void emitSquareTrunk(BarkWriter& w, const TreeSkeleton& t, const TreeSegment& s, float groundMin,
+                     const std::function<bool(int, int, int)>& present, const std::function<bool(int, int)>& ownedHere) {
+    const TreeNode& n0 = t.node(s, 0);
+    const TreeNode& nTop = t.node(s, s.nodeCount - 1);
+    const float ax = n0.p.x, az = n0.p.z;
+    const int cxBase = (int)std::lround(ax), czBase = (int)std::lround(az); // columns cxBase-1 .. cxBase
+    const float yBottom = std::min(n0.p.y, groundMin - 0.15f), yTop = nTop.p.y;
+    auto radiusAt = [&](float y) {
+        if (y <= n0.p.y) return n0.r;
+        for (uint32_t i = 1; i < s.nodeCount; ++i) {
+            const TreeNode& a = t.node(s, i - 1);
+            const TreeNode& b = t.node(s, i);
+            if (y <= b.p.y || i + 1 == s.nodeCount) return lerpf(a.r, b.r, clampf((y - a.p.y) / std::max(1e-4f, b.p.y - a.p.y), 0.0f, 1.0f));
+        }
+        return nTop.r;
+    };
+    const int ly0 = floorToInt(n0.p.y), ly1 = floorToInt(yTop - 1e-4f);
+    // kSquareSub arc pieces per quarter
+    // Quarter k spans angles [k, k+1] * 90 degrees; angle 0 = +x, 90 = +z.
+    auto column = [&](int k, int& cx, int& cz) {
+        bool px = k == 0 || k == 3, pz = k == 0 || k == 1;
+        cx = px ? cxBase : cxBase - 1;
+        cz = pz ? czBase : czBase - 1;
+    };
+    auto has = [&](int k, int ly) {
+        if (ly < ly0 || ly > ly1) return false;
+        int cx, cz;
+        column(((k % 4) + 4) % 4, cx, cz);
+        return present(cx, ly, cz);
+    };
+    auto levelY0 = [&](int ly) { return ly == ly0 ? yBottom : (float)ly; };
+    auto levelY1 = [&](int ly) { return ly == ly1 ? yTop : (float)(ly + 1); };
+    const float kHalfPi = 1.57079633f;
+    const uint8_t side = w.sideTex, cut = w.capTex;
+
+    for (int k = 0; k < 4; ++k) {
+        int cx, cz;
+        column(k, cx, cz);
+        if (!ownedHere(cx, cz)) continue;
+        // Runs of present levels: one bark wedge each.
+        for (int ly = ly0; ly <= ly1;) {
+            if (!has(k, ly)) {
+                ++ly;
+                continue;
+            }
+            int run = ly;
+            while (run + 1 <= ly1 && has(k, run + 1)) ++run;
+            float ya = levelY0(ly), yb = levelY1(run);
+            float ra = radiusAt(std::max(ya, n0.p.y)), rb = radiusAt(yb);
+            float slope = (ra - rb) / std::max(1e-3f, yb - ya);
+            uint32_t base = (uint32_t)w.verts.size();
+            for (int i = 0; i <= kSquareSub; ++i) {
+                float ang = kHalfPi * ((float)k + (float)i / (float)kSquareSub);
+                float c = std::cos(ang), sn = std::sin(ang);
+                Vec3 nrm = normalize(Vec3(c, slope, sn));
+                float u = w.uOffset + w.wraps * ((float)k + (float)i / (float)kSquareSub) * 0.25f;
+                w.verts.push_back(barkVert(Vec3(ax + c * ra, ya, az + sn * ra) - w.origin, nrm, u, w.vOffset - ya, side, w.tint));
+                w.verts.push_back(barkVert(Vec3(ax + c * rb, yb, az + sn * rb) - w.origin, nrm, u, w.vOffset - yb, side, w.tint));
+            }
+            for (int i = 0; i < kSquareSub; ++i) {
+                uint32_t a0 = base + 2 * i, b0 = a0 + 1, a1 = a0 + 2, b1 = a0 + 3;
+                w.idx.insert(w.idx.end(), {a0, b0, a1, a1, b0, b1});
+            }
+            if (w.stats) ++w.stats->spans;
+
+            // Quarter-disc caps where the column above / below is gone.
+            auto capAt = [&](float y, float r, float facing) {
+                Vec3 p[kSquareSub + 2];
+                float uv[kSquareSub + 2][2];
+                p[0] = Vec3(ax, y, az);
+                uv[0][0] = w.capU + 0.5f;
+                uv[0][1] = w.capV + 0.5f;
+                for (int i = 0; i <= kSquareSub; ++i) {
+                    float ang = kHalfPi * ((float)k + (float)i / (float)kSquareSub);
+                    float c = std::cos(ang), sn = std::sin(ang);
+                    p[i + 1] = Vec3(ax + c * r, y, az + sn * r);
+                    uv[i + 1][0] = w.capU + 0.5f + 0.47f * c;
+                    uv[i + 1][1] = w.capV + 0.5f + 0.47f * sn;
+                }
+                flatFan(w, p, uv, kSquareSub + 2, Vec3(0, facing, 0), cut);
+                if (w.stats) ++w.stats->caps;
+            };
+            if (run == ly1 || !has(k, run + 1)) capAt(yb, rb, 1.0f);
+            if (ly > ly0) capAt(ya, ra, -1.0f); // the level below is gone (runs end at missing levels)
+            ly = run + 1;
+        }
+        // Flat cut faces toward a missing neighbouring quarter, level by level.
+        for (int edge = 0; edge < 2; ++edge) {
+            int nb = edge == 0 ? k - 1 : k + 1;
+            float ang = kHalfPi * (float)(edge == 0 ? k : k + 1);
+            float c = std::cos(ang), sn = std::sin(ang);
+            Vec3 tangent(-sn, 0, c);
+            Vec3 nrm = edge == 0 ? tangent * -1.0f : tangent;
+            for (int ly = ly0; ly <= ly1;) {
+                if (!has(k, ly) || has(nb, ly)) {
+                    ++ly;
+                    continue;
+                }
+                int run = ly;
+                while (run + 1 <= ly1 && has(k, run + 1) && !has(nb, run + 1)) ++run;
+                float ya = levelY0(ly), yb = levelY1(run);
+                float ra = radiusAt(std::max(ya, n0.p.y)), rb = radiusAt(yb);
+                Vec3 p[4] = {Vec3(ax, ya, az), Vec3(ax + c * ra, ya, az + sn * ra), Vec3(ax + c * rb, yb, az + sn * rb),
+                             Vec3(ax, yb, az)};
+                // Split wood: the end-grain texture's radial profile, stretched up the cut.
+                float uv[4][2] = {{w.capU + 0.5f, w.capV + 0.5f},
+                                  {w.capU + 0.97f, w.capV + 0.5f},
+                                  {w.capU + 0.97f, w.capV + 0.52f},
+                                  {w.capU + 0.5f, w.capV + 0.52f}};
+                flatFan(w, p, uv, 4, nrm, cut);
+                ly = run + 1;
+            }
+        }
+    }
+}
+
 struct Span {
     uint32_t piece;
     float k0, k1;
@@ -210,6 +345,11 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
         // trunk so sloped terrain never shows a gap under the tree.
         int rx = floorToInt(t.root.x), ry = floorToInt(t.root.y), rz = floorToInt(t.root.z);
         bool baseDrawn = crossSectionWood(rx, ry, rz, t.baseRadius) && !skipped(rx, ry, rz);
+        if (t.giant) // any of the four trunk columns still standing
+            for (int q = 0; q < 4 && !baseDrawn; ++q) {
+                int qx = rx - (q & 1), qz = rz - (q >> 1);
+                baseDrawn = isWood(qx, ry, qz) && !skipped(qx, ry, qz);
+            }
         float groundMin = t.root.y;
         for (int i = 0; i < 4; ++i) {
             float ox = (i & 1 ? 1.0f : -1.0f) * t.baseRadius, oz = (i & 2 ? 1.0f : -1.0f) * t.baseRadius;
@@ -232,6 +372,17 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
                 w.capV = (float)((h >> 22) & 0x3F);
             }
             int sides = sidesFor(std::max(t.node(s, 0).r, t.node(s, s.nodeCount - 1).r));
+            if (s.square) {
+                emitSquareTrunk(w, t, s, groundMin,
+                                [&](int x, int y, int z) {
+                                    // Solid terrain (a column on a slope) hides its quarter anyway;
+                                    // only an opened block (air, leaves, glass) cuts the trunk.
+                                    uint8_t blk = world.getBlock(x, y, z);
+                                    bool solid = blk != AIR && blk != TREE_LEAF && blk != AMBER_GLASS;
+                                    return solid && !skipped(x, y, z);
+                                }, ownedHere);
+                continue;
+            }
 
             if (s.kind == SEG_TWIG) {
                 const Vec3& a = t.node(s, 0).p;
@@ -281,7 +432,7 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
                     ++j;
                 Ring a = frames.at(t, s, first.piece, first.k0);
                 Ring b = frames.at(t, s, spans[j].piece, spans[j].k1);
-                if (s.kind == SEG_TRUNK && i == 0) a.c.y = std::min(a.c.y, groundMin - 0.15f);
+                if (s.kind == SEG_TRUNK && s.parent < 0 && i == 0) a.c.y = std::min(a.c.y, groundMin - 0.15f);
                 w.tube(a, b, sides);
                 if (i > 0 && !spans[i - 1].drawn) w.cap(a, sides, -1.0f);
                 bool last = j + 1 == spans.size();

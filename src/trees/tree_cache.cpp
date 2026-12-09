@@ -13,6 +13,7 @@ size_t TreeCache::KeyHash::operator()(const TreeKey& k) const {
     mix((uint32_t)k.x);
     mix((uint32_t)k.y);
     mix((uint32_t)k.z);
+    mix(k.age);
     return (size_t)h;
 }
 
@@ -27,7 +28,7 @@ const TreeSkeleton& TreeCache::get(const TreeKey& key) {
     if (entries_.size() >= capacity_) evict();
     ++builds_;
     Entry& e = entries_[key];
-    e.tree = buildTreeSkeleton(key.species, key.seed, key.rootPosition());
+    e.tree = buildTreeSkeleton(key.species, key.seed, key.rootPosition(), key.age);
     e.lastUse = clock_;
     return e.tree;
 }

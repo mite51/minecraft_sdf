@@ -43,10 +43,17 @@ Vec3 rotateAround(const Vec3& v, const Vec3& k, float a) {
     return v * c + cross(k, v) * s + k * (dot(k, v) * (1.0f - c));
 }
 
+// Square (2x2) trunks keep at least this radius, so all four block columns
+// around the corner axis (centres 0.707 away) stay wood.
+constexpr float kSquareRadius = 0.76f;
+
 struct Builder {
     const TreeSpecies& sp;
     TreeSkeleton& t;
     TreeRng rng;
+    float crown = 1.0f; // crown scale for the tree's age
+    // Trunk pieces in height order (a square lower trunk may carry a 1x1 leader).
+    std::vector<int> trunkSegs;
 
     Builder(const TreeSpecies& s, TreeSkeleton& tree, uint32_t seed) : sp(s), t(tree), rng(seed) {}
 
@@ -91,15 +98,45 @@ struct Builder {
         t.clumps.push_back({c, Vec3(rXZ, rY, rXZ), rng.next(), seg});
     }
 
-    float clumpRadius(float scale = 1.0f) { return rng.range(sp.clumpRadius) * scale * (t.giant ? 1.25f : 1.0f); }
+    // Clumps never get thinner than the leaf voxels can hold as a surface.
+    float clumpRadius(float scale = 1.0f) { return std::max(0.8f, rng.range(sp.clumpRadius) * scale * crown); }
 
-    // Trunk leader from the root, leaning and gently S-curved.
-    int buildTrunk(float leaderLen, float topRadius) {
+    // Trunk leader from the root, leaning and gently S-curved. A large tree's
+    // trunk is straight up its block corner instead (square), and when
+    // `squareTop` < leaderLen it hands over to a 1x1 leader from there.
+    int buildTrunk(float leaderLen, float topRadius, float squareTop = -1.0f) {
         float leanAz = rng.f() * kTwoPi;
         float leanAmt = std::sin(rng.f() * sp.lean);
         Vec3 leanDir(std::cos(leanAz), 0, std::sin(leanAz));
         Vec3 curveDir(-leanDir.z, 0, leanDir.x);
         float curveAmt = sp.curve * t.height * rng.sym();
+
+        if (t.giant) {
+            float top = squareTop > 0.0f ? std::min(squareTop, leaderLen) : leaderLen;
+            std::vector<TreeNode> pts;
+            const int n = 4;
+            float rTop = std::max(kSquareRadius, lerpf(t.baseRadius, topRadius, top / leaderLen));
+            for (int i = 0; i < n; ++i) {
+                float u = (float)i / (float)(n - 1);
+                float r = std::max(kSquareRadius, lerpf(t.baseRadius, rTop, u));
+                pts.push_back({t.root + Vec3(0, u * top, 0), i == 0 ? r * 1.06f : r});
+            }
+            int sq = addSegment(pts, -1, 0, SEG_TRUNK);
+            t.segments[sq].square = true;
+            trunkSegs.push_back(sq);
+            if (top < leaderLen - 0.5f) {
+                // 1x1 leader from the centre of one of the four columns.
+                Vec3 start = t.root + Vec3(-0.5f, top - 0.5f, -0.5f);
+                std::vector<TreeNode> lead;
+                int m = 4;
+                for (int i = 0; i < m; ++i) {
+                    float u = (float)i / (float)(m - 1);
+                    lead.push_back({start + Vec3(0, u * (leaderLen - top + 0.5f), 0), lerpf(0.45f, topRadius, u)});
+                }
+                trunkSegs.push_back(addSegment(lead, sq, 0, SEG_TRUNK));
+            }
+            return sq;
+        }
 
         int n = leaderLen > 9.0f ? 6 : (leaderLen > 3.0f ? 5 : 3);
         std::vector<TreeNode> pts;
@@ -112,11 +149,27 @@ struct Builder {
             if (i == 0) r *= 1.08f;
             pts.push_back({t.root + Vec3(off.x, y, off.z), r});
         }
-        return addSegment(pts, -1, 0, SEG_TRUNK);
+        int seg = addSegment(pts, -1, 0, SEG_TRUNK);
+        trunkSegs.push_back(seg);
+        return seg;
+    }
+
+    // Point on the trunk at height y above the root (across all trunk pieces).
+    TreeNode trunkAt(float y, int* segOut = nullptr) const {
+        for (size_t i = 0; i < trunkSegs.size(); ++i) {
+            const TreeSegment& s = t.segments[trunkSegs[i]];
+            float y0 = t.node(s, 0).p.y - t.root.y, y1 = t.node(s, s.nodeCount - 1).p.y - t.root.y;
+            if (y <= y1 || i + 1 == trunkSegs.size()) {
+                if (segOut) *segOut = trunkSegs[i];
+                return pointOn(trunkSegs[i], (y - y0) / std::max(1e-3f, y1 - y0));
+            }
+        }
+        return t.node(t.segments[0], 0);
     }
 
     void buildRoots(int trunk) {
-        int n = sp.rootFlares + (t.giant ? 2 : 0);
+        if (t.age == AGE_SAPLING) return;
+        int n = sp.rootFlares + (t.giant ? 2 : 0) - (t.age == AGE_YOUNG ? 1 : 0);
         if (n <= 0) return;
         float az0 = rng.f() * kTwoPi;
         for (int k = 0; k < n; ++k) {
@@ -137,8 +190,10 @@ struct Builder {
     // Length multiplier for a limb at relative height `rel` inside the crown.
     float envelope(float rel) const {
         switch (sp.canopy) {
-        case CanopyShape::Dome: return 1.0f - 0.45f * std::pow(rel, 1.5f);
-        case CanopyShape::Oval: return 0.65f + 0.45f * std::sin(kPi * clampf(rel * 0.85f + 0.1f, 0.0f, 1.0f));
+        // Crowns taper toward the top.
+        case CanopyShape::Dome: return 1.0f - 0.65f * std::pow(rel, 1.3f);
+        case CanopyShape::Oval:
+            return (0.60f + 0.45f * std::sin(kPi * clampf(rel * 0.85f + 0.1f, 0.0f, 1.0f))) * (1.0f - 0.35f * rel);
         case CanopyShape::FlatTop: return 1.0f - 0.30f * rel;
         default: return 1.0f;
         }
@@ -193,6 +248,8 @@ struct Builder {
         buildRoots(trunk);
 
         int count = rng.irange(sp.branchMin, sp.branchMax) + (t.giant ? 1 : 0);
+        if (t.age == AGE_SAPLING) count = std::max(2, count / 2);
+        int depth = std::max(0, sp.depth - (t.age == AGE_SAPLING ? 2 : (t.age == AGE_YOUNG ? 1 : 0)));
         float az0 = rng.f() * kTwoPi;
         for (int i = 0; i < count; ++i) {
             float h, az;
@@ -209,12 +266,13 @@ struct Builder {
             float len = rng.range(sp.branchLength) * t.height * envelope(rel) * (t.giant ? 0.75f : 1.0f);
             TreeNode at = pointOn(trunk, h / leaderLen);
             float r0 = split ? at.r * 0.75f : std::min(at.r * 0.7f, t.baseRadius * 0.6f);
-            growBranch(at.p, dirFrom(az, rng.range(sp.branchPitch)), len, r0, trunk, 1, sp.depth);
+            growBranch(at.p, dirFrom(az, rng.range(sp.branchPitch)), len, r0, trunk, 1, depth);
         }
 
         // The leader itself ends in foliage unless the trunk split into limbs.
         if (!split) {
-            TreeNode top = t.nodes[t.segments[trunk].firstNode + t.segments[trunk].nodeCount - 1];
+            const TreeSegment& lead = t.segments[trunkSegs.back()];
+            TreeNode top = t.node(lead, lead.nodeCount - 1);
             float rad = clumpRadius(1.1f);
             addClump(top.p + Vec3(0, rad * sp.clumpSquash * 0.45f, 0), rad, rad * sp.clumpSquash, trunk);
         }
@@ -236,19 +294,31 @@ struct Builder {
         }
     }
 
+    // Conifers: a straight leader with distinct tiers of drooping branches,
+    // each tier a ring of flat sprays, shrinking toward the top. Older trees
+    // carry their crown higher, over a bare lower trunk with a few dead stubs.
     void buildWhorled() {
-        int trunk = buildTrunk(t.height, t.baseRadius * sp.taper);
+        float baseFrac = rng.range(sp.forkHeight);
+        switch (t.age) {
+        case AGE_SAPLING: baseFrac *= 0.4f; break;
+        case AGE_YOUNG: baseFrac *= 0.7f; break;
+        case AGE_ADULT: baseFrac += 0.14f; break;
+        default: baseFrac += 0.32f; break;
+        }
+        float crownBase = std::max(0.4f, baseFrac * t.height);
+        int trunk = buildTrunk(t.height, t.baseRadius * sp.taper, crownBase + 1.5f);
         buildRoots(trunk);
 
-        float crownBase = rng.range(sp.forkHeight) * t.height;
-        float maxLen = rng.range(sp.branchLength) * t.height * (t.giant ? 0.9f : 1.0f);
-        float spacing = rng.range(0.8f, 1.2f) * (t.giant ? 1.2f : 1.0f);
-        for (float y = crownBase; y < t.height - 0.9f;) {
+        float maxLen = rng.range(sp.branchLength) * t.height * (t.giant ? 0.85f : 1.0f);
+        float spacing = clampf(2.9f * crown, 1.6f, 3.3f) * rng.range(0.92f, 1.08f);
+        int tier = 0;
+        for (float y = crownBase; y < t.height - 1.2f * crown; ++tier) {
             float rel = (y - crownBase) / std::max(0.5f, t.height - crownBase);
-            float len = maxLen * std::pow(1.0f - rel, 0.9f) + 0.4f;
-            int n = rng.irange(sp.branchMin, sp.branchMax);
+            float len = maxLen * std::pow(1.0f - rel, 0.85f) + 0.35f;
+            int n = rng.irange(sp.branchMin, sp.branchMax) - (t.age == AGE_SAPLING ? 2 : 0);
             float az0 = rng.f() * kTwoPi;
-            TreeNode at = pointOn(trunk, y / t.height);
+            int atSeg = 0;
+            TreeNode at = trunkAt(y, &atSeg);
             for (int k = 0; k < n; ++k) {
                 float az = az0 + (float)k * kTwoPi / (float)n + rng.sym() * 0.3f;
                 Vec3 d = dirFrom(az, rng.range(sp.branchPitch));
@@ -261,21 +331,39 @@ struct Builder {
                     d = normalize(d);
                     p += d * (len * 0.5f);
                 }
-                int seg = addSegment(pts, trunk, 1, SEG_LIMB);
-                float base = lerpf(sp.clumpRadius.hi, sp.clumpRadius.lo, rel) * (t.giant ? 1.2f : 1.0f);
+                int seg = addSegment(pts, atSeg, 1, SEG_LIMB);
+                // Flat sprays along the branch: wide, thin (but at least
+                // ~1.5 voxels so the tier keeps a surface), bigger low down.
+                float base = lerpf(sp.clumpRadius.hi, sp.clumpRadius.lo, rel) * crown * (t.giant ? 1.15f : 1.0f);
                 for (int c = 0; c < sp.clumpsPerTip; ++c) {
-                    float u = sp.clumpsPerTip == 1 ? 1.0f : lerpf(0.5f, 1.0f, (float)c / (float)(sp.clumpsPerTip - 1));
-                    float rad = base * rng.range(0.9f, 1.1f) * (0.8f + 0.2f * u);
-                    addClump(pointOn(seg, u).p, rad, rad * sp.clumpSquash, seg);
+                    float u = sp.clumpsPerTip == 1 ? 1.0f : lerpf(0.45f, 1.0f, (float)c / (float)(sp.clumpsPerTip - 1));
+                    float rad = std::max(0.8f, base * rng.range(0.9f, 1.1f) * (0.75f + 0.25f * u));
+                    addClump(pointOn(seg, u).p, rad, std::max(0.78f, rad * sp.clumpSquash), seg);
                 }
             }
-            y += spacing * (1.0f - 0.3f * rel);
+            y += spacing * (1.0f - 0.25f * rel);
         }
 
-        // Pointed top: a thin visual leader with a tall narrow clump.
-        TreeNode top = t.nodes[t.segments[trunk].firstNode + t.segments[trunk].nodeCount - 1];
-        float rad = sp.clumpRadius.lo * 0.75f;
-        addClump(top.p - Vec3(0, 0.3f, 0), rad, rad * 1.6f, trunk);
+        // Dead stubs on the bare lower trunk of older trees (visual twigs).
+        if (t.age >= AGE_ADULT && crownBase > 3.0f) {
+            int stubs = rng.irange(2, t.giant ? 6 : 4);
+            for (int k = 0; k < stubs; ++k) {
+                float y = rng.range(crownBase * 0.35f, crownBase - 0.5f);
+                int atSeg = 0;
+                TreeNode at = trunkAt(y, &atSeg);
+                Vec3 d = dirFrom(rng.f() * kTwoPi, -rng.range(0.1f, 0.5f));
+                float off = t.giant ? 0.0f : at.r * 0.5f;
+                Vec3 p0 = at.p + Vec3(d.x, 0, d.z) * off;
+                std::vector<TreeNode> pts = {{p0, 0.07f}, {p0 + d * rng.range(0.6f, 1.4f) * crown + d * at.r, 0.03f}};
+                addSegment(pts, atSeg, 1, SEG_LIMB); // thinner than twigCutoff: visual only
+            }
+        }
+
+        // Pointed top: a small tall clump on the leader tip.
+        const TreeSegment& lead = t.segments[trunkSegs.back()];
+        TreeNode top = t.node(lead, lead.nodeCount - 1);
+        float rad = std::max(0.8f, sp.clumpRadius.lo * 0.75f * crown);
+        addClump(top.p - Vec3(0, 0.3f, 0), rad, rad * 1.6f, trunkSegs.back());
     }
 
     void buildBush() {
@@ -336,25 +424,40 @@ struct Builder {
 
 } // namespace
 
-// The giant roll uses its own stream so forcing it in the Tree lab doesn't
-// reshuffle every other random choice for the same seed.
-bool treeRollsGiant(int species, uint32_t seed) {
-    TreeRng giantRng(seed ^ 0xA511E9B3u);
-    return giantRng.f() < treeSpecies(species).giantChance;
-}
+bool treeCanBeLarge(int species) { return treeSpecies(species).largeChance > 0.0f; }
 
-TreeSkeleton buildTreeSkeleton(int species, uint32_t seed, const Vec3& root, const TreeBuildOptions& opt) {
+TreeSkeleton buildTreeSkeleton(int species, uint32_t seed, const Vec3& root, int age) {
     const TreeSpecies& sp = treeSpecies(species);
     TreeSkeleton t;
     t.species = (uint8_t)((species >= 0 && species < TREE_SPECIES_COUNT) ? species : 0);
     t.seed = seed;
-    t.root = root;
-
-    t.giant = opt.forceGiant >= 0 ? (opt.forceGiant == 1 && sp.giantChance > 0) : treeRollsGiant(species, seed);
+    age = std::clamp(age, 0, AGE_COUNT - 1);
+    if (sp.form == TreeForm::Bush || (age == AGE_LARGE && !treeCanBeLarge(t.species))) age = AGE_ADULT;
+    t.age = (uint8_t)age;
+    t.giant = age == AGE_LARGE;
+    // A 2x2 trunk stands on the corner shared by the root block's four columns.
+    t.root = t.giant ? root + Vec3(0.5f, 0.0f, 0.5f) : root;
 
     Builder b(sp, t, seed);
-    t.height = t.giant ? b.rng.range(sp.giantHeight) : b.rng.range(sp.height);
-    t.baseRadius = t.giant ? b.rng.range(sp.giantTrunkRadius) : b.rng.range(sp.trunkRadius);
+    float h = t.giant ? b.rng.range(sp.largeHeight) : b.rng.range(sp.height);
+    float r = t.giant ? b.rng.range(sp.largeTrunkRadius) : b.rng.range(sp.trunkRadius);
+    float stage = b.rng.f(); // where in its age band this tree sits
+    switch (age) {
+    case AGE_SAPLING:
+        h = std::max(2.5f, h * lerpf(0.20f, 0.30f, stage));
+        r *= 0.30f;
+        b.crown = 0.55f;
+        break;
+    case AGE_YOUNG:
+        h *= lerpf(0.48f, 0.66f, stage);
+        r *= 0.60f;
+        b.crown = 0.75f;
+        break;
+    case AGE_LARGE: b.crown = 1.15f; break;
+    default: break;
+    }
+    t.height = h;
+    t.baseRadius = r;
 
     switch (sp.form) {
     case TreeForm::Branching: b.buildBranching(); break;

@@ -81,10 +81,11 @@ inline std::vector<uint8_t> generateBlockTextures() {
     return data;
 }
 
-// Classic 16x16 tree textures (TreeTexLayer order). Leaf layers are light and
-// nearly grey: each tree's tint supplies the hue.
+// Classic 16x16 tree textures: the 8 surface layers in TreeTexLayer order,
+// then CARDS_COUNT x TREE_CARD_VARIANTS leaf cards (transparent background).
+// Leaf layers are light and nearly grey: each tree's tint supplies the hue.
 inline std::vector<uint8_t> generateTreeTextures() {
-    std::vector<uint8_t> data((size_t)TREE_TEX_COUNT * TEX_SIZE * TEX_SIZE * 4);
+    std::vector<uint8_t> data((size_t)CLASSIC_TREE_LAYER_COUNT * TEX_SIZE * TEX_SIZE * 4);
     auto put = [&](int layer, int x, int y, float r, float g, float b) {
         auto to8 = [](float v) { return (uint8_t)(v < 0 ? 0 : (v > 1 ? 255 : (int)(v * 255.0f + 0.5f))); };
         uint8_t* p = &data[(((size_t)layer * TEX_SIZE + y) * TEX_SIZE + x) * 4];
@@ -144,6 +145,67 @@ inline std::vector<uint8_t> generateTreeTextures() {
             if (rnd(x, y, 362) > 0.78f) n *= 0.45f;
             put(TREE_TEX_CANOPY_NEEDLE, x, y, 0.56f * n, 0.64f * n, 0.60f * n);
         }
+
+    // Leaf cards: one pixel-art leaf or needle sprig per variant.
+    for (int sheet = 0; sheet < CARDS_COUNT; ++sheet)
+        for (int var = 0; var < TREE_CARD_VARIANTS; ++var) {
+            int layer = TREE_TEX_CARDS_BROADLEAF + sheet * TREE_CARD_VARIANTS + var;
+            uint8_t* img = &data[(size_t)layer * TEX_SIZE * TEX_SIZE * 4];
+            auto px = [&](int x, int y, float r, float g, float b) {
+                if (x < 0 || y < 0 || x >= TEX_SIZE || y >= TEX_SIZE) return;
+                auto to8 = [](float v) { return (uint8_t)(v < 0 ? 0 : (v > 1 ? 255 : (int)(v * 255.0f + 0.5f))); };
+                uint8_t* p = img + ((size_t)y * TEX_SIZE + x) * 4;
+                p[0] = to8(r); p[1] = to8(g); p[2] = to8(b); p[3] = 255;
+            };
+            uint32_t seed = 500u + (uint32_t)(sheet * 16 + var);
+            if (sheet == CARDS_NEEDLE) {
+                // One sprig: a stem with needles angled up both sides.
+                for (int y = 1; y < 16; ++y) {
+                    px(8, y, 0.42f, 0.36f, 0.26f);
+                    if (y < 14 && y % 2 == var % 2) {
+                        float sh = 0.85f + 0.3f * rnd(y, var, seed);
+                        int len = 2 + (int)((15 - y) * 0.25f);
+                        for (int k = 1; k <= len; ++k) {
+                            px(8 - k, y - k / 2, 0.58f * sh, 0.66f * sh, 0.62f * sh);
+                            px(8 + k, y - k / 2, 0.58f * sh, 0.66f * sh, 0.62f * sh);
+                        }
+                    }
+                }
+                continue;
+            }
+            // One leaf: a pointed oval (birch narrower, maple wider and lobed)
+            // with a darker midrib, stem at the bottom.
+            float halfW = sheet == CARDS_BIRCH ? 4.0f : (sheet == CARDS_MAPLE ? 6.5f : 5.0f);
+            float lr = sheet == CARDS_MAPLE ? 0.80f : 0.62f, lg = sheet == CARDS_MAPLE ? 0.74f : 0.68f, lb = 0.56f;
+            int lean = (int)(rnd(var, sheet, 371) * 3.0f) - 1;
+            for (int y = 1; y < 14; ++y) {
+                float t = (13.0f - (float)y) / 12.0f; // 0 at the base, 1 at the tip
+                float w = halfW * std::sin(3.14159f * std::pow(t, 0.8f));
+                if (sheet == CARDS_MAPLE) w *= 0.8f + 0.35f * std::fabs(std::sin(t * 9.0f)); // lobes
+                int cx = 8 + (lean * (13 - y)) / 13;
+                for (int x = 0; x < 16; ++x) {
+                    float d = std::fabs((float)x + 0.5f - (float)cx);
+                    if (d > w) continue;
+                    float sh = (0.88f + 0.2f * rnd(x, y, seed)) * (x < cx ? 1.06f : 0.92f);
+                    if (d < 0.6f) sh *= 0.78f; // midrib
+                    px(x, y, lr * sh, lg * sh, lb * sh);
+                }
+            }
+            for (int y = 14; y < 16; ++y) px(8, y, 0.42f, 0.36f, 0.26f); // stem
+        }
+    // Transparent pixels take the layer's average colour so mips don't darken edges.
+    for (int layer = TREE_TEX_CARDS_BROADLEAF; layer < CLASSIC_TREE_LAYER_COUNT; ++layer) {
+        uint8_t* img = &data[(size_t)layer * TEX_SIZE * TEX_SIZE * 4];
+        int sum[3] = {0, 0, 0}, n = 0;
+        for (int i = 0; i < TEX_SIZE * TEX_SIZE; ++i)
+            if (img[i * 4 + 3]) {
+                for (int c = 0; c < 3; ++c) sum[c] += img[i * 4 + c];
+                ++n;
+            }
+        for (int i = 0; i < TEX_SIZE * TEX_SIZE; ++i)
+            if (!img[i * 4 + 3] && n)
+                for (int c = 0; c < 3; ++c) img[i * 4 + c] = (uint8_t)(sum[c] / n);
+    }
     return data;
 }
 
@@ -154,4 +216,4 @@ inline std::vector<uint8_t> generateClassicTextures() {
     data.insert(data.end(), trees.begin(), trees.end());
     return data;
 }
-constexpr int CLASSIC_LAYER_COUNT = TEX_COUNT + TREE_TEX_COUNT;
+constexpr int CLASSIC_LAYER_COUNT = TEX_COUNT + CLASSIC_TREE_LAYER_COUNT;

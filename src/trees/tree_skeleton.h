@@ -27,6 +27,10 @@ struct TreeSegment {
     int32_t parent = -1;    // parent segment, -1 for the trunk
     uint8_t level = 0;      // 0 = trunk/roots, 1 = primary limb, 2+ = children
     TreeSegmentKind kind = SEG_TRUNK;
+    // Large trunks: a vertical axis on a block corner with radius >= 0.75, so
+    // it fills exactly the 2x2 block columns around the axis. Meshed as four
+    // quarter-wedges, one per column, so each block can be mined on its own.
+    bool square = false;
 };
 
 struct TreeClump {
@@ -39,7 +43,8 @@ struct TreeClump {
 struct TreeSkeleton {
     uint8_t species = 0;
     uint32_t seed = 0;
-    bool giant = false;
+    uint8_t age = AGE_ADULT;
+    bool giant = false; // large with a 2x2 trunk (root on the block corner)
     Vec3 root;          // trunk base centre on the ground
     float height = 0;   // chosen height (blocks)
     float baseRadius = 0;
@@ -55,12 +60,11 @@ struct TreeSkeleton {
     const TreeNode& node(const TreeSegment& s, uint32_t i) const { return nodes[s.firstNode + i]; }
 };
 
-struct TreeBuildOptions {
-    int forceGiant = -1; // -1 = roll from seed, 0 = never, 1 = always (debug/Tree lab)
-};
+// Whether `species` grows large (2x2-trunk) trees at all.
+bool treeCanBeLarge(int species);
 
-// Whether buildTreeSkeleton(species, seed, ...) rolls a giant, without building it.
-bool treeRollsGiant(int species, uint32_t seed);
-
-TreeSkeleton buildTreeSkeleton(int species, uint32_t seed, const Vec3& root,
-                               const TreeBuildOptions& opt = TreeBuildOptions());
+// `root` is the centre of the root block's bottom face:
+// (x + 0.5, y, z + 0.5). A large tree moves its trunk to the block corner
+// (x + 1, y, z + 1) so the 2x2 trunk covers x..x+1, z..z+1. Ages a species
+// can't reach (large without largeChance) fall back to adult.
+TreeSkeleton buildTreeSkeleton(int species, uint32_t seed, const Vec3& root, int age = AGE_ADULT);

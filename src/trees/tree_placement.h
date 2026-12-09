@@ -5,6 +5,9 @@
 //   * Trees sit on a jittered 7-block grid. Forest density decides whether a
 //     cell gets a tree, the biome (temperature, moisture, altitude) decides the
 //     species, and a priority hash thins neighbours closer than their spacing.
+//     Main-layer trees are adults, young trees or (some species) large 2x2 trees.
+//   * Understory: saplings and young trees on a jittered 4-block grid fill the
+//     gaps, kept out of main-layer crowns and spaced among themselves.
 //   * Bushes sit on a jittered 4-block grid, favour forest edges and clearings,
 //     and are dropped inside a tree's crown.
 #pragma once
@@ -12,7 +15,7 @@
 
 #include "tree_cache.h"
 
-// Furthest a tree's wood or leaves reach from its trunk (20-block giant oak).
+// Furthest a tree's wood or leaves reach from its trunk (large oak).
 // A chunk must consider trees rooted up to this far outside its edges.
 constexpr int TREE_REACH = 12;
 
@@ -30,9 +33,11 @@ TreeBiome sampleTreeBiome(int wx, int wz, int groundY);
 float treeSuitability(int species, const TreeBiome& b);
 
 struct PlacedTree {
-    TreeKey key;
-    bool giant = false;
+    TreeKey key; // key.age: growth stage
 };
+
+// Blocks kept clear around a trunk of this species and age.
+float treeSpacing(int species, int age);
 
 // Every tree and bush whose trunk lies in [x0, x1) x [z0, z1), in a fixed order.
 // Uses `cache` to read crown sizes when keeping bushes out of tree crowns.

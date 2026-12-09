@@ -24,7 +24,8 @@ struct Mesh {
     VkBuffer buffer = VK_NULL_HANDLE; // vertices followed by indices
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize indexOffset = 0;
-    uint32_t indexCount = 0;
+    uint32_t indexCount = 0;       // opaque triangles
+    uint32_t cutoutIndexCount = 0; // leaf cards, right after the opaque indices
     std::shared_ptr<SharedMeshStorage> shared;
 };
 
@@ -136,6 +137,7 @@ private:
     VkPipelineLayout terrainLayout_ = VK_NULL_HANDLE;
     VkPipeline terrainPipeline_ = VK_NULL_HANDLE;
     VkPipeline wireframePipeline_ = VK_NULL_HANDLE;
+    VkPipeline cutoutPipeline_ = VK_NULL_HANDLE; // double-sided, alpha-tested leaf cards
     VkPipelineLayout lineLayout_ = VK_NULL_HANDLE;
     VkPipeline linePipeline_ = VK_NULL_HANDLE;
 

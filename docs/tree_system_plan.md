@@ -132,6 +132,16 @@ Tree vertices set a new **finish ID** (`layers[1]`): `FINISH_BARK`, `FINISH_CANO
 - Baked / Generated: binding 3, loaded from `assets/baked_trees.png` / `assets/generated_trees.png`. **Until those atlases exist, each pack derives stand-in layers from its own log and leaf materials** (`loadTreeTextures`). The leaf-card atlases (8.2) are not used until phase 7.
 - Debugging: `--screenshot file.png` (saves the last smoke frame) and `--materials 0-4` pick a pack from the command line.
 
+**As built (phase 7, leaf cards):**
+- `emitTreeCanopy` adds cards on surface cells, picked by a world-grid hash with 14% chance per owned cell. Each card is 0.8–1.4 blocks, rooted 0.12 inside the surface and tilted 35–70° out of it. Needle sprays instead droop outward, lying nearly flat. Cards use the canopy normal for lighting.
+- Card vertices: `layers[0]` = card sheet (`TREE_TEX_CARDS_*`, 8–11), `layers[3]` = variant (0–3), `uv` = 0..1 within the variant.
+- `Renderer::createMesh` moves card triangles to the end of the index buffer (`Mesh::cutoutIndexCount`). The cutout pipeline draws them double-sided with `terrain.frag` compiled with `-DCUTOUT`. Its alpha test rises with mip level, so distant cards keep their coverage.
+- Card textures:
+  - Classic: 16 extra 16×16 layers (sheet × variant).
+  - Procedural: four 512px sheets composed at load time from the leaf and needle sprites.
+  - Baked / Generated: `*_leafcards.png` (2048×512; alpha, or a flat magenta background keyed at load time), with the composed sheets as stand-ins until those files exist.
+- Cost: 6×6-chunk forest patch, 7.2k cards (14.5k triangles). Tree triangles total 0.82× the legacy trees.
+
 ### 5.3 Cutout pipeline
 - A second `terrain` pipeline variant: `cullMode = NONE`, with `discard` when `alpha < 0.5` in the card path. Alpha-to-coverage is used when MSAA is on. Card vertices go in a separate index range or buffer for each chunk.
 - The pipeline can be reused later for grass and flowers.
@@ -229,3 +239,27 @@ Classic 16Ã—16 versions are code-generated in `textures.h` and need no images.
 1. ~~What happens to felled pieces once they land?~~ Decided: they despawn after a delay.
 2. ~~Baked pack source~~ Decided: a second generator pass in the soft hand-painted Baked style (see 8.4).
 3. ~~Save format~~ Decided: world edits aren't saved yet, so nothing needs migrating. When saving is added, it should store per-chunk voxel edits (tree voxels included). Trees regenerate from seeds, so skeletons never need saving.
+
+## As built (rework: ages, 2x2 large trunks, layered conifers, single-leaf cards)
+
+* **Leaf cards** are single leaves (one needle sprig for conifers) per variant,
+  smaller (0.38-0.6 blocks) and denser (`kCardChance` 0.32).
+* **Ages** (`TreeAge`): sapling, young, adult, large, stored in `TreeKey::age`
+  (part of the cache hash). Saplings are ~0.25x adult height with a twig trunk,
+  young trees ~0.57x; crowns scale with age. `largeChance` replaces the giant roll.
+* **Heights**: broadleaves ~50% taller (oak 11-19, birch 12-21, ash/maple 11-17),
+  with Dome/Oval envelopes narrowing toward the top.
+* **Conifers** (`buildWhorled`): distinct flat tiers ~2.9 blocks apart that shrink
+  upward; adults and large trees carry the crown high over a bare trunk with a few
+  dead stubs; a pointed top clump.
+* **Large trees** stand on the root block's corner with a vertical `square` trunk
+  segment (radius >= 0.76) that voxelizes to exactly 2x2 columns. The bark mesher
+  draws it as four quarter-wedges, one per column, with end-grain caps and flat
+  cut faces wherever a neighbouring block is opened, so each trunk block mines on
+  its own. Large conifers hand over to a 1x1 leader above the crown base.
+* **Placement**: main 7-block grid picks young (28%), adult or large; an
+  understory 4-block grid adds saplings and young trees outside main crowns.
+  Spacing scales by age (0.35 / 0.6 / 1.0 / 1.6 x species spacing). Over
+  1024x1024: ~2100 saplings, 3000 young, 3200 adult, 125 large (1.7x the old
+  generator's tree count).
+* Tree lab: "Age" combo and an "All ages" lineup replace the Giant combo.
