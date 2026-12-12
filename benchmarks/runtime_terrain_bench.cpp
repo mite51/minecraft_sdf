@@ -11,6 +11,7 @@
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_vulkan.h"
 #include "../tests/terrain_mining_fixture.h"
+#include "../tests/source_jobs_fixture.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -28,11 +29,41 @@ int main(int argc,char** argv) {
     Renderer renderer;SDFLandscape land;std::unique_ptr<GpuTerrain> gpu;
     GLFWwindow* window=nullptr;int result=0;
     try {
+        if (argc == 2 && std::string(argv[1]) == "--bench-source-tile") {
+            // Same hillside tile and one-chunk halo as the first interactive frame.
+            std::vector<SourceJobs::Coord> coords;
+            for (int z = -21; z <= -16; ++z)
+                for (int x = -1; x <= 4; ++x) coords.emplace_back(x,z);
+            SourceJobs queue;
+            for (int pass = 0; pass < 8; ++pass) {
+                for (int order = 0; order < 2; ++order) {
+                    const bool cuda = (pass + order) % 2 != 0;
+                    World world;
+                    auto start = Clock::now();
+                    if (cuda) {
+                        queue.submit(world, coords);
+                        std::vector<std::unique_ptr<Chunk>> ready;
+                        while (!queue.poll(ready)) std::this_thread::yield();
+                        for (auto& c : ready) world.insertGenerated(std::move(c));
+                    } else {
+                        for (auto [x,z] : coords) world.generate(x,z);
+                    }
+                    std::printf("Source tile: pass=%d backend=%s ms=%.2f\n",
+                                pass, cuda ? "cuda" : "cpu", elapsed(start));
+                }
+            }
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--check-source-jobs") {
+            checkSourceJobs();
+            return 0;
+        }
         std::string backend=argc>1?argv[1]:"gpu64",scene=argc>2?argv[2]:"hillside";
         int repeats=argc>3?std::atoi(argv[3]):30;
         bool validate=argc>4&&std::string(argv[4])=="--validate";
         bool useGPU=backend=="gpu64";
-        if((!useGPU&&backend!="cpu16")||repeats<1||(scene!="hillside"&&scene!="mountain"&&scene!="showcase"&&scene!="mining"))throw std::runtime_error("Usage: RuntimeTerrainBench cpu16|gpu64 hillside|mountain|showcase|mining [repetitions] [--validate]");
+        if((!useGPU&&backend!="cpu16")||repeats<1||(scene!="hillside"&&scene!="mountain"&&scene!="showcase"&&scene!="mining"&&scene!="cache"))throw std::runtime_error("Usage: RuntimeTerrainBench cpu16|gpu64 hillside|mountain|showcase|mining|cache [repetitions] [--validate]");
+        if(scene=="cache"&&!useGPU)throw std::runtime_error("The cache regression requires gpu64");
         if(!glfwInit())throw std::runtime_error("GLFW init failed");
         glfwWindowHint(GLFW_CLIENT_API,GLFW_NO_API);glfwWindowHint(GLFW_VISIBLE,GLFW_FALSE);
         window=glfwCreateWindow(960,540,"Terrain runtime benchmark",nullptr,nullptr);
@@ -41,7 +72,8 @@ int main(int argc,char** argv) {
         renderer.setVsync(false);
         int originX=scene=="mountain"?-64:0,originZ=scene=="mountain"?-384:-320;
         if(scene=="mining"){originX=-128;originZ=-448;}
-        constexpr int area=128;
+        if(scene=="cache"){originX=-64;originZ=-384;land.terrain.settings.legacyTrees=true;}
+        int area=128;
         if(scene=="showcase")land.setState(createShowcaseScene(std::floor(terrainHeight(16,-300))));
         std::vector<Vertex> vertices;std::vector<uint32_t> indices;std::vector<DrawItem> items;
         auto frame=[&](int x0,int z0) {
@@ -100,9 +132,27 @@ int main(int argc,char** argv) {
             fflush(stdout);
         };
         auto start=Clock::now();
-        if(useGPU){gpu=std::make_unique<GpuTerrain>(12);gpu->validate=validate;}
+        if(useGPU){gpu=std::make_unique<GpuTerrain>(scene=="cache"?2:12);gpu->validate=validate;}
         rebuild(originX,originZ,false);frame(originX,originZ);measure("initial_load",{elapsed(start)});
-        if(scene=="mining") {
+        if(scene=="cache") {
+            auto meshAt=[&](int x,int z)->const Mesh* {
+                for(auto tile:gpu->tiles())if(tile.x==x&&tile.z==z)return tile.mesh;
+                return nullptr;
+            };
+            const Mesh* original=meshAt(originX>>6,originZ>>6);
+            if(!original)throw std::runtime_error("Cache regression requires an initial resident mesh");
+            area=192;rebuild(originX,originZ,false);frame(originX,originZ);
+            if(meshAt(originX>>6,originZ>>6)!=original)
+                throw std::runtime_error("Growing the input cache replaced an unchanged resident mesh");
+            uint64_t uploaded=gpu->uploadedBytes;
+            rebuild(originX,originZ,true);frame(originX,originZ);
+            if(gpu->uploadedBytes!=uploaded)
+                throw std::runtime_error("An unchanged expanded world lost its resident input data");
+            area=64;rebuild(originX,originZ,false);frame(originX,originZ);
+            rebuild(originX-5*64,originZ-3*64,false);frame(originX-5*64,originZ-3*64);
+            area=192;rebuild(originX,originZ,false);frame(originX,originZ);
+            fprintf(stderr,"PASS input cache growth, preserved meshes, residency, shrink, negative coordinates and reload\n");
+        } else if(scene=="mining") {
             auto probe=TerrainMiningFixture::findNaturalUndercut(land,originX,originZ,area);
             int nx=probe.x+probe.dx,nz=probe.z+probe.dz;
             for(int y=probe.y-1;y<=probe.y+1;++y)land.setVoxelEdit(nx,y,nz,AIR);

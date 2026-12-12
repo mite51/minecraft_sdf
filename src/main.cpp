@@ -26,6 +26,7 @@
 #include "textures.h"
 #include "world.h"
 #include "terrain_gpu.h"
+#include "source_jobs.h"
 #include "terrain_mesh.h"
 #include "memory_usage.h"
 
@@ -38,6 +39,8 @@ struct App {
     TreeLab treeLab;
     World& world = editor.land.terrain;
     bool gpuTerrain = true;
+    bool gpuSources = true;
+    std::unique_ptr<SourceJobs> sourceJobs;
     std::unique_ptr<GpuTerrain> terrainGpu;
 
     Vec3 camPos{20.5f, 65.0f, -290.5f};
@@ -127,7 +130,7 @@ void remeshChunk(App& app, Chunk& c) {
     app.renderer.destroyMesh(c.mesh);
     c.mesh = app.renderer.createMesh(app.scratchVerts, app.scratchIndices);
     app.clumpCache.add(c, app.world.trees);
-    c.dirty = c.urgent = false;
+    c.dirty = c.urgent = c.pendingTreeMesh = false;
 }
 
 bool neighboursReady(const World& w, const Chunk& c) {
@@ -227,11 +230,21 @@ bool streamChunks(App& app) {
     }
     app.terrainGpu->retain(app.renderer,targets);
     bool complete=true;
-    for(auto tile:targets)for(int z=-1;z<=4;++z)for(int x=-1;x<=4;++x) {
-        int cx=tile.first*4+x,cz=tile.second*4+z;
-        if(app.world.find(cx,cz))continue;
-        complete=false;
-        if(!overBudget())app.editor.land.prepareTerrainChunk(*app.world.generate(cx,cz));
+    if (app.sourceJobs) {
+        std::vector<std::unique_ptr<Chunk>> completed;
+        app.sourceJobs->poll(completed);
+        for (auto& chunk : completed) {
+            if (!needed.count({chunk->cx, chunk->cz}) || app.world.find(chunk->cx, chunk->cz)) continue;
+            app.editor.land.prepareTerrainChunk(*chunk);
+            app.world.insertGenerated(std::move(chunk));
+        }
+    } else {
+        for(auto tile:targets)for(int z=-1;z<=4;++z)for(int x=-1;x<=4;++x) {
+            int cx=tile.first*4+x,cz=tile.second*4+z;
+            if(app.world.find(cx,cz))continue;
+            complete=false;
+            if(!overBudget())app.editor.land.prepareTerrainChunk(*app.world.generate(cx,cz));
+        }
     }
     std::vector<std::pair<int,int>> jobs;
     for(auto tile:targets) {
@@ -244,7 +257,10 @@ bool streamChunks(App& app) {
         if(!ready){complete=false;continue;}
         if(!dirty)continue;
         complete=false;
-        if(!urgent&&(overBudget()||jobs.size()>=4))continue;
+        if (!urgent) {
+            if (app.sourceJobs && !jobs.empty()) continue;
+            if (!app.sourceJobs && (overBudget() || jobs.size() >= 4)) continue;
+        }
         jobs.push_back(tile);
     }
     app.terrainGpu->build(app.editor.land,app.renderer,jobs);
@@ -254,10 +270,50 @@ bool streamChunks(App& app) {
             if(c.dirty||!c.mesh)remeshChunk(app,c);
             c.terrainResident=false;
         }else {
-            if(c.dirty||!c.terrainResident)remeshChunk(app,c);
+            if (c.dirty || !c.terrainResident) {
+                if (app.sourceJobs && !c.urgent)
+                    c.pendingTreeMesh = !c.treeKeys.empty() || c.mesh;
+                else
+                    remeshChunk(app,c);
+            }
             c.terrainResident=true;
         }
         c.dirty=c.urgent=false;
+    }
+    // Only enqueue missing chunks for the nearest incomplete tile. This keeps
+    // tree descriptions local and bounds pinned memory while the camera moves.
+    bool submitted = false;
+    if (app.sourceJobs && !app.sourceJobs->busy() && (jobs.empty() || !overBudget())) {
+        std::vector<SourceJobs::Coord> missing;
+        for (auto [tx, tz] : targets) {
+            for (int z = -1; z <= 4; ++z) for (int x = -1; x <= 4; ++x) {
+                int cx = tx * 4 + x, cz = tz * 4 + z;
+                if (!app.world.find(cx, cz)) missing.emplace_back(cx, cz);
+            }
+            if (!missing.empty()) {
+                app.sourceJobs->submit(app.world, missing);
+                submitted = true;
+                break;
+            }
+        }
+    }
+    // Present the ground immediately. Build at most one ordinary tree mesh
+    // per frame using the same source voxels; authored edits stay immediate.
+    if (app.sourceJobs && (!overBudget() || (jobs.empty() && !submitted))) {
+        bool builtTree = false;
+        for (auto [tx, tz] : targets) {
+            for (int z = 0; z < 4 && !builtTree; ++z) {
+                for (int x = 0; x < 4; ++x) {
+                    auto* c = app.world.find(tx * 4 + x, tz * 4 + z);
+                    if (c && c->pendingTreeMesh && !c->dirty) {
+                        remeshChunk(app, *c);
+                        builtTree = true;
+                        break;
+                    }
+                }
+            }
+            if (builtTree) break;
+        }
     }
     // An urgent edit can be fully rebuilt above. Report the resulting state,
     // rather than keeping the streamer unready for the frame that did the work.
@@ -266,7 +322,7 @@ bool streamChunks(App& app) {
         if(!app.terrainGpu->contains(tile.first,tile.second))return false;
         for(int z=0;z<4;++z)for(int x=0;x<4;++x) {
             auto* c=app.world.find(tile.first*4+x,tile.second*4+z);
-            if(!c||c->dirty)complete=false;
+            if(!c||c->dirty||c->pendingTreeMesh)complete=false;
         }
     }
     return complete;
@@ -339,7 +395,9 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--cpu-terrain") {
+        if (arg == "--gpu-sources" || arg == "--cpu-sources") {
+            app.gpuSources = arg == "--gpu-sources";
+        } else if (arg == "--cpu-terrain") {
             app.gpuTerrain=false;
         } else if (arg == "--gpu-terrain") {
             app.gpuTerrain=true;
@@ -390,7 +448,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--materials" && i + 1 < argc) {
             app.materialMode = MaterialMode(std::clamp(std::atoi(argv[++i]), 0, (int)MaterialMode::Count - 1));
         } else {
-            std::puts("Options: --tree-lod clumps --profile-trees --no-leaf-cards --fog-distance 0.5-4 --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames --treelab --legacy-trees --screenshot file.png --materials 0-4");
+            std::puts("Options: --gpu-sources | --cpu-sources --tree-lod clumps --profile-trees --no-leaf-cards --fog-distance 0.5-4 --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames --treelab --legacy-trees --screenshot file.png --materials 0-4");
             return 1;
         }
     }
@@ -469,6 +527,7 @@ int main(int argc, char** argv) {
         app.renderer.init(app.window, generateClassicTextures(), TEX_SIZE, CLASSIC_LAYER_COUNT,
                           loadSprites(), SPRITE_SIZE, SPRITE_COUNT, app.gpuTerrain);
         if(app.gpuTerrain)app.terrainGpu=std::make_unique<GpuTerrain>((2*app.renderRadius+3)/4+8);
+        if (app.gpuTerrain && app.gpuSources) app.sourceJobs = std::make_unique<SourceJobs>();
         styleSDFPalette();
         buildOffsets(app);
         setMouseCapture(app, !app.smokeFrames && !app.treeLab.open);
@@ -481,6 +540,9 @@ int main(int argc, char** argv) {
         std::array<std::vector<double>, 11> profileSamples;
         uint64_t settledRebuilds = 0, settledUploads = 0;
         double previousProfileStart = 0;
+        const double streamBegin = glfwGetTime();
+        double lastPresent = streamBegin, firstTileMs = -1, movementMaxMs = 0;
+        std::vector<double> intervals;
         std::vector<double> editTimes;
         std::vector<DrawItem> items;
         std::vector<LineVertex> worldLines, hudLines;
@@ -604,7 +666,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            SDFPick hit = e.land.pick(app.camPos, fwd, 45.0f, e.mode == SDFEditor::Build);
+            SDFPick hit = e.land.pick(app.camPos, fwd, 45.0f, e.mode == SDFEditor::Build, bool(app.sourceJobs));
             int hover = e.hoverHandle(app.camPos, fwd);
 
             if (app.treeLab.open) {
@@ -640,7 +702,7 @@ int main(int argc, char** argv) {
                                           glfwGetMouseButton(app.window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS &&
                                           now >= app.nextPlaceTime))) {
                     app.nextPlaceTime = now + 0.22;
-                    SDFPick surface = e.land.pick(app.camPos, fwd, 45.0f, false);
+                    SDFPick surface = e.land.pick(app.camPos, fwd, 45.0f, false, bool(app.sourceJobs));
                     e.place(surface);
                 }
                 if (app.middlePressed && hit.hit && hit.material >= DIRT) {
@@ -699,6 +761,7 @@ int main(int argc, char** argv) {
                     items.push_back({c.mesh, mn});
                 }
             }
+            const size_t itemsBeforeTerrain = items.size();
             if(app.terrainGpu)for(auto tile:app.terrainGpu->tiles()) {
                 if(!tile.mesh)continue;
                 Vec3 mn{float(tile.x*64),0,float(tile.z*64)};
@@ -752,6 +815,15 @@ int main(int argc, char** argv) {
             ImGui::Render();
             double drawStart = profileTime();
             app.renderer.drawFrame(fp, drawItems, worldLines, hudLines);
+            if (app.profileTrees && app.streamSmoke) {
+                const double nowPresented = glfwGetTime();
+                const double ms = (nowPresented - lastPresent) * 1000;
+                lastPresent = nowPresented;
+                intervals.push_back(ms);
+                if (app.lastSmokeStep >= 0) movementMaxMs = std::max(movementMaxMs, ms);
+                if (firstTileMs < 0 && items.size() > itemsBeforeTerrain)
+                    firstTileMs = (nowPresented - streamBegin) * 1000;
+            }
             if (app.profileTrees && loaded && measured >= 24 && measured < app.smokeFrames) {
                 settledRebuilds += app.clumpCache.revision - oldRevision;
                 settledUploads += app.renderer.clumpUploads - oldUploads;
@@ -790,6 +862,14 @@ int main(int argc, char** argv) {
                     std::printf("MineCraftSDF smoke: %d steady frames, %.2f ms/frame, %d SDF chunks active (last CUDA build %.2f ms, %d tris).\n",
                                 measured - 1, 1000.0 * measuredSeconds / (measured - 1),
                                 e.land.totalSDFChunks(), e.land.lastSdfBuildMs(), e.land.lastSdfTris());
+                    if (!intervals.empty()) {
+                        std::sort(intervals.begin(), intervals.end());
+                        auto over = [&](double ms) { return size_t(intervals.end() - std::upper_bound(intervals.begin(), intervals.end(), ms)); };
+                        std::printf("Source profile: backend=%s first_ms=%.2f frames=%zu p99_ms=%.2f max_ms=%.2f move_max_ms=%.2f over16=%zu over33=%zu\n",
+                            app.sourceJobs ? "cuda" : "cpu", firstTileMs, intervals.size(),
+                            intervals[size_t(std::ceil(.99 * intervals.size()))-1], intervals.back(),
+                            movementMaxMs, over(1000./60), over(1000./30));
+                    }
                     if (app.profileTrees) {
                         std::printf("Sampled steady frames: %llu clump repacks, %llu instance uploads.\n",
                                     (unsigned long long)settledRebuilds, (unsigned long long)settledUploads);
@@ -854,6 +934,7 @@ int main(int argc, char** argv) {
         exitCode = 1;
     }
 
+    app.sourceJobs.reset();
     releaseWorld(app);
     app.renderer.shutdown();
     glfwDestroyWindow(app.window);

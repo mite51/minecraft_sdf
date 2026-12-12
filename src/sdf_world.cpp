@@ -470,7 +470,7 @@ void SDFLandscape::applyStateToWorldChunk(Chunk& c) {
     }
 }
 
-TerrainChunkUpload SDFLandscape::buildTerrainUpload(int cx, int cz) {
+TerrainChunkUpload SDFLandscape::buildTerrainUpload(int cx, int cz, bool generateMissing) {
     TerrainChunkUpload up{};
     up.chunkOriginX = cx * CHUNK_SIZE;
     up.chunkOriginZ = cz * CHUNK_SIZE;
@@ -479,7 +479,7 @@ TerrainChunkUpload SDFLandscape::buildTerrainUpload(int cx, int cz) {
     // Ensure 3x3 chunk neighborhood exists for exact agreed corner heights
     for (int dz = -1; dz <= 1; ++dz) {
         for (int dx = -1; dx <= 1; ++dx) {
-            if (!terrain.find(cx + dx, cz + dz)) {
+            if (generateMissing && !terrain.find(cx + dx, cz + dz)) {
                 Chunk* gen = terrain.generate(cx + dx, cz + dz);
                 applyStateToWorldChunk(*gen);
             }
@@ -613,7 +613,7 @@ void SDFLandscape::mesh(const Chunk& chunk, std::vector<Vertex>& outVerts, std::
 
 // ---- Unified Raymarch + Voxel Picking --------------------------------------
 
-SDFPick SDFLandscape::pick(Vec3 origin, Vec3 dir, float range, bool selectCut) {
+SDFPick SDFLandscape::pick(Vec3 origin, Vec3 dir, float range, bool selectCut, bool loadedOnly) {
     SDFPick best{};
     float bestT = range;
     dir = normalize(dir);
@@ -685,7 +685,7 @@ SDFPick SDFLandscape::pick(Vec3 origin, Vec3 dir, float range, bool selectCut) {
         int cz = floorToInt(z) >> 4;
         if (cx == curCX && cz == curCZ) return;
         curCX = cx; curCZ = cz;
-        curTF = buildTerrainUpload(cx, cz);
+        curTF = buildTerrainUpload(cx, cz, !loadedOnly);
         curVO = collectVoxelOps(cx, cz);
         curPrims = collectChunkPrimitives(cx, cz);
         curScene.terrain.chunkOriginX = curTF.chunkOriginX;
@@ -705,6 +705,10 @@ SDFPick SDFLandscape::pick(Vec3 origin, Vec3 dir, float range, bool selectCut) {
     float t = 0.08f;
     for (int step = 0; step < 1200 && t < bestT; ++step) {
         Vec3 pos = origin + dir * t;
+        if (loadedOnly) {
+            const auto* c = terrain.find(floorToInt(pos.x) >> 4, floorToInt(pos.z) >> 4);
+            if (!c || (!c->mesh && !c->terrainResident)) { t += .25f; continue; }
+        }
         loadChunkFor(pos.x, pos.z);
 
         int bx = floorToInt(pos.x), by = floorToInt(pos.y), bz = floorToInt(pos.z);

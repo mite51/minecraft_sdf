@@ -84,7 +84,7 @@ public:
               bool computeMetrics = false);
 
     // Unified raymarch + voxel picking (also picks subtracted cutters when selectCut is true)
-    SDFPick pick(Vec3 origin, Vec3 dir, float range, bool selectCut);
+    SDFPick pick(Vec3 origin, Vec3 dir, float range, bool selectCut, bool loadedOnly = false);
 
     // Telemetry from most recent SDF chunk build
     int totalSDFChunks() const { return (int)m_byChunk.size(); }
@@ -94,7 +94,7 @@ public:
 private:
     void rebuildIndex();
     void applyStateToWorldChunk(Chunk& c);
-    TerrainChunkUpload buildTerrainUpload(int cx, int cz);
+    TerrainChunkUpload buildTerrainUpload(int cx, int cz, bool generateMissing = true);
     std::vector<VoxelOpGPU> collectVoxelOps(int cx, int cz) const;
     std::vector<SDFPrimitive> collectChunkPrimitives(int cx, int cz) const;
 

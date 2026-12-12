@@ -1,9 +1,10 @@
 // Hash-based 2D gradient noise + fractal sum. Deterministic, no tables.
 #pragma once
 #include <cmath>
+#include "source_math.h"
 #include <cstdint>
 
-inline uint32_t hash2i(int x, int z, uint32_t seed) {
+SOURCE_HD inline uint32_t hash2i(int x, int z, uint32_t seed) {
     uint32_t h = seed * 0x9E3779B1u + 0x7F4A7C15u;
     h ^= (uint32_t)x * 0x85EBCA6Bu;
     h = (h << 13) | (h >> 19);
@@ -18,12 +19,12 @@ inline uint32_t hash2i(int x, int z, uint32_t seed) {
 }
 
 // Uniform float in [0,1).
-inline float hash01(int x, int z, uint32_t seed) {
+SOURCE_HD inline float hash01(int x, int z, uint32_t seed) {
     return (float)(hash2i(x, z, seed) >> 8) * (1.0f / 16777216.0f);
 }
 
-inline float gradDot(uint32_t h, float dx, float dz) {
-    static const float g[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1},
+SOURCE_HD inline float gradDot(uint32_t h, float dx, float dz) {
+    constexpr float g[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1},
                                   {0.7071f, 0.7071f}, {-0.7071f, 0.7071f},
                                   {0.7071f, -0.7071f}, {-0.7071f, -0.7071f}};
     const float* v = g[h & 7];
@@ -31,7 +32,7 @@ inline float gradDot(uint32_t h, float dx, float dz) {
 }
 
 // Roughly in [-1, 1].
-inline float perlin2(float x, float z, uint32_t seed) {
+SOURCE_HD inline float perlin2(float x, float z, uint32_t seed) {
     float fx = std::floor(x), fz = std::floor(z);
     int ix = (int)fx, iz = (int)fz;
     float dx = x - fx, dz = z - fz;
@@ -46,7 +47,7 @@ inline float perlin2(float x, float z, uint32_t seed) {
     return (a + (b - a) * v) * 1.5f;
 }
 
-inline float fbm2(float x, float z, int octaves, uint32_t seed) {
+SOURCE_HD inline float fbm2(float x, float z, int octaves, uint32_t seed) {
     float sum = 0, amp = 1, norm = 0;
     for (int i = 0; i < octaves; ++i) {
         sum += perlin2(x, z, seed + (uint32_t)i * 101u) * amp;

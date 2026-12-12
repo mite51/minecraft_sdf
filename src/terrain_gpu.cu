@@ -28,6 +28,9 @@ template<class T> struct DeviceBuffer {
         T* next=nullptr;check(cudaMalloc(&next,n*sizeof(T)));
         if(p)cudaFree(p);p=next;capacity=n;
     }
+    void swap(DeviceBuffer& other) noexcept {
+        std::swap(p,other.p);std::swap(capacity,other.capacity);
+    }
 };
 struct Counts {
     uint32_t v=0,i=0;
@@ -75,7 +78,9 @@ __global__ void gatherCounts(const Counts* offsets,Counts* totals,int jobs) {
 struct GpuTerrain::Impl {
     struct Version {uint64_t identity=0,revision=0;};
     int width;
-    std::vector<Bench::Chunk> host;
+    // Allocate source snapshots only as tiles arrive. Reserving/growing the
+    // index grid must not zero or copy hundreds of MB on the render thread.
+    std::vector<std::unique_ptr<Bench::Chunk>> host;
     std::vector<std::array<Version,16>> versions;
     DeviceBuffer<Bench::Chunk> chunks;
     DeviceBuffer<int> jobs;
@@ -83,13 +88,54 @@ struct GpuTerrain::Impl {
     DeviceBuffer<char> scanScratch;
     std::map<std::pair<int,int>,Mesh*> meshes;
     explicit Impl(int w):width(w),host(size_t(w)*w),versions(size_t(w)*w) {
-        for(auto& c:host){c.cx=INT_MIN;c.cz=INT_MIN;}
         chunks.reserve(host.size());
         initSlots<<<(int(host.size())+127)/128,128>>>(chunks.p,int(host.size()));
         check(cudaGetLastError());
     }
-    int slot(int x,int z)const{return ((z%width+width)%width)*width+(x%width+width)%width;}
+    static int slotAt(int x,int z,int w){return ((z%w+w)%w)*w+(x%w+w)%w;}
+    int slot(int x,int z)const{return slotAt(x,z,width);}
+    void ensureCapacity(const World& world) {
+        if(world.chunks.empty())return;
+        int minX=INT_MAX,minZ=INT_MAX,maxX=INT_MIN,maxZ=INT_MIN;
+        for(const auto& kv:world.chunks) {
+            int x=kv.second->cx>>2,z=kv.second->cz>>2;
+            minX=std::min(minX,x);maxX=std::max(maxX,x);
+            minZ=std::min(minZ,z);maxZ=std::max(maxZ,z);
+        }
+        // Modulo slots are unique when the grid covers the complete loaded
+        // coordinate span, including partially populated halo tiles.
+        int required=std::max(maxX-minX+1,maxZ-minZ+1);
+        if(required<=width)return;
+        int nextWidth=std::max(required,width+std::max(1,width/2));
+        size_t nextSize=size_t(nextWidth)*nextWidth;
+        std::vector<std::unique_ptr<Bench::Chunk>> nextHost(nextSize);
+        std::vector<std::array<Version,16>> nextVersions(nextSize);
+        DeviceBuffer<Bench::Chunk> nextChunks;nextChunks.reserve(nextSize);
+        initSlots<<<(int(nextSize)+127)/128,128>>>(nextChunks.p,int(nextSize));
+        check(cudaGetLastError());
+        std::set<std::pair<int,int>> live;
+        for(const auto& kv:world.chunks)live.insert({kv.second->cx>>2,kv.second->cz>>2});
+        for(size_t old=0;old<host.size();++old) {
+            if(!host[old])continue;
+            const auto& c=*host[old];
+            if(c.cx==INT_MIN||!live.count({c.cx,c.cz}))continue;
+            int next=slotAt(c.cx,c.cz,nextWidth);
+            nextVersions[next]=versions[old];
+            check(cudaMemcpy(nextChunks.p+next,chunks.p+old,sizeof(Bench::Chunk),cudaMemcpyDeviceToDevice));
+        }
+        for(auto& cached:host)if(cached&&live.count({cached->cx,cached->cz})) {
+            int next=slotAt(cached->cx,cached->cz,nextWidth);
+            nextHost[next]=std::move(cached);
+        }
+        // Input buffers are private to CUDA; rendered meshes own independent
+        // Vulkan allocations and remain valid during the cache replacement.
+        // Commit only after allocation and copies succeed, keeping live data
+        // and revision tracking resident instead of forcing a full re-upload.
+        host.swap(nextHost);versions.swap(nextVersions);chunks.swap(nextChunks);
+        width=nextWidth;
+    }
     void sync(SDFLandscape& land,uint64_t& uploaded) {
+        ensureCapacity(land.terrain);
         std::vector<bool> changed(host.size(),false);
         std::map<int,std::pair<int,int>> occupied;
         for(auto& kv:land.terrain.chunks) {
@@ -98,7 +144,11 @@ struct GpuTerrain::Impl {
             auto key=std::make_pair(x,z);
             auto [it,inserted]=occupied.emplace(s,key);
             if(!inserted&&it->second!=key)throw std::runtime_error("GPU terrain input cache is too small for loaded world");
-            auto& b=host[s];
+            if(!host[s]) {
+                host[s]=std::unique_ptr<Bench::Chunk>(new Bench::Chunk);
+                host[s]->cx=INT_MIN;host[s]->cz=INT_MIN;
+            }
+            auto& b=*host[s];
             if(b.cx!=x||b.cz!=z) {
                 std::memset(&b,0,sizeof(b));b.cx=x;b.cz=z;
                 std::fill(std::begin(b.shapedY),std::end(b.shapedY),int16_t(-1));
@@ -123,7 +173,7 @@ struct GpuTerrain::Impl {
             version={c.identity,c.revision};changed[s]=true;
         }
         for(size_t s=0;s<changed.size();++s)if(changed[s]) {
-            check(cudaMemcpy(chunks.p+s,&host[s],sizeof(Bench::Chunk),cudaMemcpyHostToDevice));
+            check(cudaMemcpy(chunks.p+s,host[s].get(),sizeof(Bench::Chunk),cudaMemcpyHostToDevice));
             uploaded+=sizeof(Bench::Chunk);
         }
     }
@@ -149,7 +199,7 @@ void GpuTerrain::build(SDFLandscape& land,Renderer& renderer,const std::vector<s
     std::vector<int> slots;
     for(auto xy:tiles) {
         int s=p.slot(xy.first,xy.second);
-        if(p.host[s].cx!=xy.first||p.host[s].cz!=xy.second)throw std::runtime_error("GPU terrain target was not generated");
+        if(!p.host[s]||p.host[s]->cx!=xy.first||p.host[s]->cz!=xy.second)throw std::runtime_error("GPU terrain target was not generated");
         slots.push_back(s);
     }
     int columns=int(slots.size())*4096;
@@ -174,10 +224,15 @@ void GpuTerrain::build(SDFLandscape& land,Renderer& renderer,const std::vector<s
         meshColumns<true><<<(columns+127)/128,128>>>(w,p.jobs.p,columns,nullptr,p.offsets.p,(Vertex*)batch.cudaVertices,(uint32_t*)batch.cudaIndices);
         check(cudaGetLastError());
         if(validate) {
-            Bench::World cpu=w;cpu.chunks=p.host.data();
+            std::unique_ptr<Bench::Chunk[]> cpuChunks(new Bench::Chunk[p.host.size()]);
+            for(size_t s=0;s<p.host.size();++s) {
+                if(p.host[s])cpuChunks[s]=*p.host[s];
+                else {cpuChunks[s].cx=INT_MIN;cpuChunks[s].cz=INT_MIN;}
+            }
+            Bench::World cpu=w;cpu.chunks=cpuChunks.get();
             std::vector<Vertex> reference,actual(total.v);std::vector<uint32_t> indices,actualI(total.i);
             HostSink<Vertex> vs{&reference};HostSink<uint32_t> is{&indices};
-            for(int s:slots)for(int z=0;z<64;++z)for(int x=0;x<64;++x)Bench::meshColumn(cpu,p.host[s],x,z,vs,is);
+            for(int s:slots)for(int z=0;z<64;++z)for(int x=0;x<64;++x)Bench::meshColumn(cpu,cpuChunks[s],x,z,vs,is);
             check(cudaMemcpy(actual.data(),batch.cudaVertices,total.v*sizeof(Vertex),cudaMemcpyDeviceToHost));
             check(cudaMemcpy(actualI.data(),batch.cudaIndices,total.i*sizeof(uint32_t),cudaMemcpyDeviceToHost));
             if(reference.size()!=actual.size()||indices!=actualI)throw std::runtime_error("Resident terrain indices differ from CPU");

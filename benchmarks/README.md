@@ -33,7 +33,34 @@ For a single case:
 ./build/Release/RuntimeTerrainBench.exe cpu16 hillside 40
 ```
 
-Substitute `mountain` or `showcase`. `RuntimeTerrainBench gpu64 mining 2 --validate` checks mountain excavations, refill, and negative 64-block boundaries. Validation compares GPU geometry against the shared CPU core; `SDFTests` independently checks that the required rock faces exist. Validation durations include CPU comparisons and geometry readback and must not be used as performance measurements.
+Substitute `mountain` or `showcase`. `RuntimeTerrainBench gpu64 mining 2 --validate` checks mountain excavations, refill, and negative 64-block boundaries. `RuntimeTerrainBench gpu64 cache 2 --validate` starts with an undersized cache, expands the loaded area, shrinks it, and moves across negative coordinates before reloading. It checks mesh preservation and unchanged-data residency during growth. Validation compares GPU geometry against the shared CPU core; `SDFTests` independently checks that the required rock faces exist. Validation durations include CPU comparisons and geometry readback and must not be used as performance measurements.
+
+## Source generation and first visible tile
+
+```powershell
+./build/Release/RuntimeTerrainBench.exe --check-source-jobs
+./build/Release/RuntimeTerrainBench.exe --bench-source-tile
+./build/Release/minecraft_sdf.exe --baseline --radius 8 --stream-smoke 36 --profile-trees --cpu-sources
+./build/Release/minecraft_sdf.exe --baseline --radius 8 --stream-smoke 36 --profile-trees --gpu-sources
+```
+
+The parity check compares full voxel arrays, heights, surface data and ordered tree keys. The source-only benchmark creates fresh worlds and times the 36 source chunks needed by the first hillside tile, including preparation of tree descriptors and GPU readback. Eight passes alternate order, reusing CUDA buffers.
+
+The app benchmark measures the first presentation call containing a visible terrain tile after renderer setup, then moves the camera 64 blocks three times. Frame times span consecutive presentation calls, including loading and movement, with VSync off in a hidden window. Both paths use the resident 64×64 GPU mesher. The CPU case uses the original streaming order. The CUDA case batches work by nearby tile and spreads ordinary tree mesh creation over frames. Runs use procedural terrain and trees without authored SDF geometry.
+
+On an i9-12900K and RTX 4090 (driver 621.40, Release, validation off), source preparation alone took 139.38 ms with the CPU generator and 10.11 ms with the CUDA jobs (eight-pass medians). The CUDA time includes CPU tree placement, descriptor transfers and assembly of editable chunks.
+
+| Radius 8, four runs per backend | CPU sources | CUDA jobs |
+|---|---:|---:|
+| First visible tile, median | 1,417.75 ms | 38.43 ms |
+| First visible tile, observed range | 1,367.35–1,549.95 ms | 34.85–38.79 ms |
+| Longest frame after moving, across runs | 382.92 ms | 37.06 ms |
+| Frames over 16.67 ms | 70 / 1,010 | 33 / 2,282 |
+| Frames over 33.33 ms | 49 / 1,010 | 1 / 2,282 |
+
+The smoke run ends after a fixed number of fully loaded frames, so total frame counts vary. First presentation also benefits from prioritizing the nearest tile and displaying ground before its tree meshes are complete.
+
+In a separate single run per backend at radius 16, first presentation took 3,326.19 ms on the CPU path and 32.64 ms with CUDA jobs. The longest frames after movement were 316.84 and 45.84 ms respectively. Three CUDA frames exceeded 33.33 ms.
 
 ## Standalone mesher comparison
 

@@ -8,7 +8,7 @@ A standalone C++17, **Vulkan**, and **CUDA 12.8** terrain and SDF construction s
 ## Unified Terrain + SDF Architecture (Option B)
 
 - **Ordinary terrain** meshes in batched **64×64 GPU render chunks**, using a resident CUDA source cache and CUDA/Vulkan shared vertex/index buffers (`src/terrain_gpu.cu`). Geometry stays on the GPU through rendering. `--cpu-terrain` selects the original 16-block CPU mesher and upload path for comparison.
-- Voxel storage, picking, edits and the save format retain their 16-block partitions. World height/block generation still runs on the CPU. The render radius keeps its original 16-block units; GPU coverage rounds outward to complete 64-block render chunks.
+- Voxel storage, picking, edits and the save format retain their 16-block partitions. By default, CUDA jobs generate the 16×16 height and voxel fields, including tree occupancy. The CPU supplies tree placements and branch shapes and receives editable chunk data. Use `--cpu-sources` to compare the original generator with the same GPU terrain mesher. The render radius keeps its original 16-block units; GPU coverage rounds outward to complete 64-block render chunks.
 - **SDF-affected 16-block chunks** (any chunk within 1.6 blocks of an SDF primitive's padded AABB) evaluate a unified GPU signed distance field (`src/sdf/SDFEval.cuh`):
   1. Exact piecewise-linear terrain heightfield matching the neighboring ordinary terrain's top triangles,
   2. Local mined/placed voxel overrides,

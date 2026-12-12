@@ -71,6 +71,7 @@ struct Chunk {
     bool urgent = false;                    // edited by the player: remesh this frame
     std::vector<TreeKey> treeKeys;          // generated trees that reach into this chunk (for the bark mesher)
     Mesh* mesh = nullptr;
+    bool pendingTreeMesh = false; // base terrain is ready before its tree mesh
     bool terrainResident = false; // represented by a shared 64-block GPU mesh
     uint64_t revision = 1; // changes to the CPU source data, separate from mesh invalidation
     uint64_t identity = 0; // distinguishes unload/reload at the same coordinates
@@ -97,6 +98,8 @@ public:
 
     Chunk* find(int cx, int cz) const;
     Chunk* generate(int cx, int cz); // creates the chunk if missing
+
+    Chunk* insertGenerated(std::unique_ptr<Chunk> chunk);
 
     uint8_t getBlock(int x, int y, int z) const;
     // Shape of the heightmapped block in column (x,z); shapedY = -1 if there is

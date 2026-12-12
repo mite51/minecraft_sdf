@@ -30,7 +30,7 @@ core = re.sub(r'std::min\(\{([^}]+)\}\)', r'min4(\1)', core)
 core = core.replace('std::min', 'bmin').replace('std::max', 'bmax')
 core = core.replace('std::lround', 'lroundf').replace('std::fabs', 'fabsf').replace('std::cos', 'cosf').replace('std::sin', 'sinf')
 
-vec = (root / 'src/vecmath.h').read_text()
+vec = (root / 'src/vecmath.h').read_text().replace('SOURCE_HD ', '')
 vec = vec[vec.index('struct Vec3'):vec.index('// Column-major')]
 vec = re.sub(r'^(    )?(inline )?(Vec3\(|Vec3\(\)|Vec3 operator|Vec3& operator|float dot|Vec3 cross|float length|Vec3 normalize|float clampf|float lerpf|float smoothstepf|int floorToInt)', r'\1HD \3', vec, flags=re.M)
 vec = vec.replace('std::sqrt', 'sqrtf').replace('std::floor', 'floorf').replace('HD Vec3() = default;', 'HD Vec3() {}')
