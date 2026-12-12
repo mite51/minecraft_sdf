@@ -16,6 +16,26 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <cuda_runtime.h>
+
+struct SharedMeshStorage {
+    VkDevice device = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize indexOffset = 0;
+    cudaExternalMemory_t external = nullptr;
+    void* mapped = nullptr;
+    VkSemaphore ready = VK_NULL_HANDLE;
+    cudaExternalSemaphore_t cudaReady = nullptr;
+    ~SharedMeshStorage() {
+        if (cudaReady) cudaDestroyExternalSemaphore(cudaReady);
+        if (mapped) cudaFree(mapped);
+        if (external) cudaDestroyExternalMemory(external);
+        if (ready) vkDestroySemaphore(device, ready, nullptr);
+        if (buffer) vkDestroyBuffer(device, buffer, nullptr);
+        if (memory) vkFreeMemory(device, memory, nullptr);
+    }
+};
 
 namespace {
 
@@ -59,8 +79,9 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBits
 // ------------------------------------------------------------------ setup --
 
 void Renderer::init(GLFWwindow* window, const std::vector<uint8_t>& textures, int texSize, int layerCount,
-                    const std::vector<uint8_t>& sprites, int spriteSize, int spriteCount) {
+                    const std::vector<uint8_t>& sprites, int spriteSize, int spriteCount, bool residentTerrain) {
     window_ = window;
+    residentTerrain_ = residentTerrain;
     createInstance();
     check(glfwCreateWindowSurface(instance_, window_, nullptr, &surface_), "glfwCreateWindowSurface");
     pickDevice();
@@ -87,7 +108,7 @@ void Renderer::createInstance() {
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "MineCraftSDF";
-    app.apiVersion = VK_API_VERSION_1_0;
+    app.apiVersion = VK_API_VERSION_1_1;
 
     uint32_t glfwCount = 0;
     const char** glfwExt = glfwGetRequiredInstanceExtensions(&glfwCount);
@@ -186,6 +207,20 @@ void Renderer::pickDevice() {
     vkGetPhysicalDeviceProperties(physical_, &props);
     std::strncpy(deviceName_, props.deviceName, sizeof(deviceName_) - 1);
     deviceName_[sizeof(deviceName_) - 1] = '\0';
+    if (residentTerrain_) {
+        VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p.pNext = &ids;
+        vkGetPhysicalDeviceProperties2(physical_, &p);
+        int count = 0, match = -1;
+        cudaGetDeviceCount(&count);
+        for (int i=0;i<count;++i) {
+            cudaDeviceProp c{};
+            if (cudaGetDeviceProperties(&c,i)==cudaSuccess && std::memcmp(c.uuid.bytes,ids.deviceUUID,VK_UUID_SIZE)==0) match=i;
+        }
+        if (match<0 || cudaSetDevice(match)!=cudaSuccess)
+            throw std::runtime_error("Resident terrain requires CUDA and Vulkan on the same GPU; use --cpu-terrain.");
+    }
     std::printf("GPU: %s\n", props.deviceName);
     std::fflush(stdout);
 }
@@ -204,13 +239,21 @@ void Renderer::createDevice() {
     hasFillModeNonSolid_ = supported.fillModeNonSolid == VK_TRUE;
     enabled.fillModeNonSolid = supported.fillModeNonSolid;
 
-    const char* ext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    std::vector<const char*> ext{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+#ifdef _WIN32
+    if (residentTerrain_) {
+        ext.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+        ext.push_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+    }
+#else
+    if (residentTerrain_) throw std::runtime_error("Resident terrain currently requires Win32 external memory; use --cpu-terrain.");
+#endif
     VkDeviceCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     ci.queueCreateInfoCount = 1;
     ci.pQueueCreateInfos = &qi;
-    ci.enabledExtensionCount = 1;
-    ci.ppEnabledExtensionNames = ext;
+    ci.enabledExtensionCount = (uint32_t)ext.size();
+    ci.ppEnabledExtensionNames = ext.data();
     ci.pEnabledFeatures = &enabled;
     check(vkCreateDevice(physical_, &ci, nullptr, &device_), "vkCreateDevice");
     vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
@@ -831,6 +874,78 @@ void Renderer::endOneShot(VkCommandBuffer cmd) {
 
 // ----------------------------------------------------------------- meshes --
 
+ResidentMeshBatch Renderer::createResidentBatch(uint32_t vertices, uint32_t indices) {
+#ifdef _WIN32
+    if (!residentTerrain_) throw std::runtime_error("Resident terrain interop was not enabled");
+    auto s = std::make_shared<SharedMeshStorage>();
+    s->device = device_;
+    s->indexOffset = VkDeviceSize(vertices)*sizeof(Vertex);
+    VkDeviceSize bytes=s->indexOffset+VkDeviceSize(indices)*sizeof(uint32_t);
+    VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    external.handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.pNext=&external; bi.size=bytes;
+    bi.usage=VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+    check(vkCreateBuffer(device_,&bi,nullptr,&s->buffer),"create resident buffer");
+    VkMemoryRequirements req{};vkGetBufferMemoryRequirements(device_,s->buffer,&req);
+    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    dedicated.buffer=s->buffer;
+    VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+    exportInfo.handleTypes=external.handleTypes;exportInfo.pNext=&dedicated;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.pNext=&exportInfo;ai.allocationSize=req.size;
+    ai.memoryTypeIndex=findMemoryType(req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    check(vkAllocateMemory(device_,&ai,nullptr,&s->memory),"allocate resident memory");
+    check(vkBindBufferMemory(device_,s->buffer,s->memory,0),"bind resident memory");
+    auto cudaCheck=[](cudaError_t e) {if(e!=cudaSuccess)throw std::runtime_error(std::string("CUDA interop: ")+cudaGetErrorString(e));};
+    struct Handle { HANDLE value=nullptr; ~Handle(){if(value)CloseHandle(value);} } memoryHandle, semaphoreHandle;
+    auto getMemory=(PFN_vkGetMemoryWin32HandleKHR)vkGetDeviceProcAddr(device_,"vkGetMemoryWin32HandleKHR");
+    auto getSemaphore=(PFN_vkGetSemaphoreWin32HandleKHR)vkGetDeviceProcAddr(device_,"vkGetSemaphoreWin32HandleKHR");
+    if(!getMemory||!getSemaphore)throw std::runtime_error("Vulkan Win32 external handles unavailable");
+    VkMemoryGetWin32HandleInfoKHR hi{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
+    hi.memory=s->memory;hi.handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+    check(getMemory(device_,&hi,&memoryHandle.value),"export resident memory");
+    cudaExternalMemoryHandleDesc md{};md.type=cudaExternalMemoryHandleTypeOpaqueWin32;
+    md.handle.win32.handle=memoryHandle.value;md.size=req.size;md.flags=cudaExternalMemoryDedicated;
+    cudaCheck(cudaImportExternalMemory(&s->external,&md));
+    cudaExternalMemoryBufferDesc bd{};bd.size=bytes;
+    cudaCheck(cudaExternalMemoryGetMappedBuffer(&s->mapped,s->external,&bd));
+    VkExportSemaphoreCreateInfo es{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+    es.handleTypes=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+    VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};si.pNext=&es;
+    check(vkCreateSemaphore(device_,&si,nullptr,&s->ready),"create resident semaphore");
+    VkSemaphoreGetWin32HandleInfoKHR sh{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR};
+    sh.semaphore=s->ready;sh.handleType=VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+    check(getSemaphore(device_,&sh,&semaphoreHandle.value),"export resident semaphore");
+    cudaExternalSemaphoreHandleDesc sd{};sd.type=cudaExternalSemaphoreHandleTypeOpaqueWin32;
+    sd.handle.win32.handle=semaphoreHandle.value;
+    cudaCheck(cudaImportExternalSemaphore(&s->cudaReady,&sd));
+    // New allocations are released to CUDA before it writes. Existing render
+    // meshes are immutable and retired only after their frame fences complete.
+    VkCommandBuffer cmd=beginOneShot();
+    VkBufferMemoryBarrier release{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    release.srcQueueFamilyIndex=queueFamily_;release.dstQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;
+    release.buffer=s->buffer;release.offset=0;release.size=VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,1,&release,0,nullptr);
+    endOneShot(cmd);
+    return {s,s->mapped,(char*)s->mapped+s->indexOffset,(void*)s->cudaReady};
+#else
+    throw std::runtime_error("Win32 CUDA/Vulkan interop required");
+#endif
+}
+
+Mesh* Renderer::createResidentView(const ResidentMeshBatch& batch,uint32_t firstIndex,uint32_t count) {
+    if(!count)return nullptr;
+    auto* m=new Mesh();m->shared=batch.storage;m->buffer=batch.storage->buffer;
+    m->indexOffset=batch.storage->indexOffset+VkDeviceSize(firstIndex)*4;m->indexCount=count;
+    return m;
+}
+
+void Renderer::publishResidentBatch(const ResidentMeshBatch& batch) {
+    pendingResident_.push_back(batch.storage);
+}
+
 Mesh* Renderer::createMesh(const std::vector<Vertex>& vertices, const std::vector<uint32_t>& indices) {
     if (vertices.empty() || indices.empty()) return nullptr;
     VkDeviceSize vbytes = vertices.size() * sizeof(Vertex);
@@ -867,8 +982,10 @@ void Renderer::destroyMesh(Mesh* mesh) {
 }
 
 void Renderer::freeMeshNow(Mesh* mesh) {
-    vkDestroyBuffer(device_, mesh->buffer, nullptr);
-    vkFreeMemory(device_, mesh->memory, nullptr);
+    if (!mesh->shared) {
+        vkDestroyBuffer(device_, mesh->buffer, nullptr);
+        vkFreeMemory(device_, mesh->memory, nullptr);
+    }
     delete mesh;
 }
 
@@ -924,6 +1041,14 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     vkBeginCommandBuffer(cmd, &bi);
+
+    for(const auto& s:pendingResident_) {
+        VkBufferMemoryBarrier acquire{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        acquire.srcQueueFamilyIndex=VK_QUEUE_FAMILY_EXTERNAL;acquire.dstQueueFamilyIndex=queueFamily_;
+        acquire.dstAccessMask=VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT|VK_ACCESS_INDEX_READ_BIT;
+        acquire.buffer=s->buffer;acquire.offset=0;acquire.size=VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,0,0,nullptr,1,&acquire,0,nullptr);
+    }
 
     VkClearValue clears[2]{};
     clears[0].color = {{params.skyColor.x, params.skyColor.y, params.skyColor.z, 1.0f}};
@@ -986,17 +1111,20 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
     vkCmdEndRenderPass(cmd);
     check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
 
-    VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    std::vector<VkSemaphore> waits{imageAvailable_[frame_]};
+    std::vector<VkPipelineStageFlags> waitStages{VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
+    for(const auto& s:pendingResident_) {waits.push_back(s->ready);waitStages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);}
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    si.waitSemaphoreCount = 1;
-    si.pWaitSemaphores = &imageAvailable_[frame_];
-    si.pWaitDstStageMask = &waitStage;
+    si.waitSemaphoreCount = (uint32_t)waits.size();
+    si.pWaitSemaphores = waits.data();
+    si.pWaitDstStageMask = waitStages.data();
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &renderFinished_[imageIndex];
     check(vkQueueSubmit(queue_, 1, &si, inFlight_[frame_]), "vkQueueSubmit");
+    pendingResident_.clear();
 
     VkPresentInfoKHR pi{};
     pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -1020,6 +1148,7 @@ void Renderer::shutdown() {
         ImGui_ImplVulkan_Shutdown();ImGui_ImplGlfw_Shutdown();ImGui::DestroyContext();
     }
     collectRetired(true);
+    pendingResident_.clear();
     for (int i = 0; i < FRAMES; ++i) {
         vkDestroySemaphore(device_, imageAvailable_[i], nullptr);
         vkDestroyFence(device_, inFlight_[i], nullptr);

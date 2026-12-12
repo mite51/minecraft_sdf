@@ -86,6 +86,21 @@ target_include_directories(sdf_ui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_link_libraries(sdf_ui PUBLIC Vulkan::Vulkan glfw)
 
 # ---- Main Executable ---------------------------------------------------------
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(BENCH_CORE "${CMAKE_BINARY_DIR}/generated/terrain_bench_core.inl")
+add_custom_command(OUTPUT "${BENCH_CORE}"
+    COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/tools/generate_terrain_core.py" "${BENCH_CORE}"
+    DEPENDS tools/generate_terrain_core.py src/terrain_gpu_snapshot.inl src/terrain_mesh.cpp src/world.cpp src/world.h src/vecmath.h src/blocks.h
+    VERBATIM)
+add_custom_target(terrain_mesher_core DEPENDS "${BENCH_CORE}")
+add_library(terrain_gpu STATIC src/terrain_gpu.cu)
+add_dependencies(terrain_gpu terrain_mesher_core)
+target_include_directories(terrain_gpu PRIVATE src "${CMAKE_BINARY_DIR}/generated")
+target_link_libraries(terrain_gpu PUBLIC CUDA::cudart Vulkan::Vulkan)
+target_compile_definitions(terrain_gpu PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_compile_options(terrain_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --extended-lambda --fmad=false>)
+set_target_properties(terrain_gpu PROPERTIES CUDA_ARCHITECTURES "89" CUDA_RUNTIME_LIBRARY Shared)
+
 add_executable(MineCraftSDF
     src/main.cpp
     src/world.cpp
@@ -100,7 +115,10 @@ set_target_properties(MineCraftSDF PROPERTIES OUTPUT_NAME minecraft_sdf)
 add_dependencies(MineCraftSDF shaders)
 target_include_directories(MineCraftSDF PRIVATE "${SHADER_OUT_DIR}" third_party src)
 target_compile_definitions(MineCraftSDF PRIVATE ASSET_DIR="${CMAKE_SOURCE_DIR}/assets" _CRT_SECURE_NO_WARNINGS NOMINMAX)
-target_link_libraries(MineCraftSDF PRIVATE sdf_engine sdf_ui Vulkan::Vulkan glfw)
+target_link_libraries(MineCraftSDF PRIVATE terrain_gpu sdf_engine sdf_ui Vulkan::Vulkan glfw)
+if(WIN32)
+    target_compile_definitions(MineCraftSDF PRIVATE VK_USE_PLATFORM_WIN32_KHR)
+endif()
 
 if(MSVC)
     target_compile_options(MineCraftSDF PRIVATE /W3 /MP)
@@ -108,6 +126,36 @@ if(MSVC)
 endif()
 
 # ---- Automated Unit & GPU Integration Tests ----------------------------------
+option(BUILD_TERRAIN_BENCHMARKS "Build production-derived CPU/CUDA terrain benchmarks" OFF)
+if(BUILD_TERRAIN_BENCHMARKS)
+    add_executable(RuntimeTerrainBench benchmarks/runtime_terrain_bench.cpp src/world.cpp src/terrain_mesh.cpp src/sdf_world.cpp src/sdf_scenes.cpp src/renderer.cpp src/sprites.cpp)
+    add_dependencies(RuntimeTerrainBench shaders)
+    target_include_directories(RuntimeTerrainBench PRIVATE "${SHADER_OUT_DIR}" third_party src)
+    target_compile_definitions(RuntimeTerrainBench PRIVATE ASSET_DIR="${CMAKE_SOURCE_DIR}/assets" NOMINMAX _CRT_SECURE_NO_WARNINGS)
+    if(WIN32)
+        target_compile_definitions(RuntimeTerrainBench PRIVATE VK_USE_PLATFORM_WIN32_KHR)
+    endif()
+    target_link_libraries(RuntimeTerrainBench PRIVATE terrain_gpu sdf_engine sdf_ui Vulkan::Vulkan glfw)
+    if(BUILD_TESTING)
+        add_test(NAME ResidentTerrainParity COMMAND RuntimeTerrainBench gpu64 showcase 2 --validate)
+        add_test(NAME ResidentTerrainNegativeCoordinates COMMAND RuntimeTerrainBench gpu64 mountain 2 --validate)
+        add_test(NAME ResidentTerrainMountainMining COMMAND RuntimeTerrainBench gpu64 mining 2 --validate)
+        add_test(NAME ResidentTerrainStreamingSmoke COMMAND MineCraftSDF --stream-smoke 36 --radius 5 --baseline)
+    endif()
+    foreach(size 16 32 64)
+        add_executable(TerrainBench${size} benchmarks/terrain_bench.cu src/world.cpp src/terrain_mesh.cpp)
+        add_dependencies(TerrainBench${size} terrain_mesher_core)
+        target_include_directories(TerrainBench${size} PRIVATE src "${CMAKE_BINARY_DIR}/generated")
+        target_compile_definitions(TerrainBench${size} PRIVATE BENCH_CHUNK_SIZE=${size} NOMINMAX _CRT_SECURE_NO_WARNINGS)
+        target_compile_options(TerrainBench${size} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --extended-lambda --fmad=false>)
+        target_link_libraries(TerrainBench${size} PRIVATE CUDA::cudart_static)
+        set_target_properties(TerrainBench${size} PROPERTIES CUDA_ARCHITECTURES "89" CUDA_RUNTIME_LIBRARY Static)
+    endforeach()
+    if(BUILD_TESTING)
+        add_test(NAME TerrainMesherProductionOracle COMMAND TerrainBench16 5)
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_executable(SDFTests
         tests/sdf_tests.cpp
@@ -124,4 +172,18 @@ if(BUILD_TESTING)
         target_compile_options(SDFTests PRIVATE /W3 /MP)
     endif()
     add_test(NAME SDFWorldAndGPU COMMAND SDFTests)
+endif()
+
+# The executable's directory must contain the shared CUDA runtime even when
+# launched from Explorer or a process whose DLL search path omits the toolkit.
+if(WIN32)
+    find_file(CUDA_RUNTIME_DLL NAMES "cudart64_${CUDAToolkit_VERSION_MAJOR}.dll"
+        PATHS "${CUDAToolkit_BIN_DIR}" NO_DEFAULT_PATH REQUIRED)
+    foreach(app_target MineCraftSDF SDFTests RuntimeTerrainBench)
+        if(TARGET ${app_target})
+            add_custom_command(TARGET ${app_target} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CUDA_RUNTIME_DLL}" "$<TARGET_FILE_DIR:${app_target}>"
+                VERBATIM)
+        endif()
+    endforeach()
 endif()

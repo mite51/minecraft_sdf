@@ -4,7 +4,6 @@
 #include <cstdint>
 
 #ifdef __CUDACC__
-__device__ __host__ __forceinline__ float clampf(float v, float lo, float hi) { return sdfClampf(v, lo, hi); }
 __device__ __host__ __forceinline__ float mixf(float a, float b, float t) { return sdfMixf(a, b, t); }
 #endif
 

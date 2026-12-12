@@ -162,7 +162,7 @@ __device__ __forceinline__ bool lookupPackedCell(const CoarseGridGPU& g, int cx,
 __device__ __forceinline__ float safeEdgeT(float v0, float v1) {
     float denom = v1 - v0;
     float t = (fabsf(denom) > 1e-12f) ? (-v0 / denom) : 0.5f;
-    return clampf(t, 1e-4f, 1.0f - 1e-4f);
+    return sdfClampf(t, 1e-4f, 1.0f - 1e-4f);
 }
 
 // 1. BVH-accelerated macro-block scouting (skip empty space)
@@ -486,7 +486,7 @@ __device__ inline bool pickFlexiDiagonal(
         float sdfCost = fmaxf(fmaxf(e1, e2), e3) + 0.5f * (ec1 + ec2);
 
         // Crease & material seam alignment: reward diagonals connecting matching normals / primIDs
-        float alignPenalty = (1.0f - clampf(dot3(na, nc), -1.0f, 1.0f)) * cellSize * 0.08f;
+        float alignPenalty = (1.0f - sdfClampf(dot3(na, nc), -1.0f, 1.0f)) * cellSize * 0.08f;
         if (pa != pc) alignPenalty += cellSize * 0.04f;
 
         // Aspect ratio regularization (prefer shorter diagonal slightly when SDF error ties)

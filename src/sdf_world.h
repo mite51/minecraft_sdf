@@ -73,6 +73,7 @@ public:
     void invalidateAllSDFChunks();
 
     bool isSDFChunk(int cx, int cz) const;
+    void prepareTerrainChunk(Chunk& c) { applyStateToWorldChunk(c); }
     const SDFPrimitive* findPrimitive(int id) const;
     SDFPrimitive* findPrimitive(int id);
 

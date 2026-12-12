@@ -409,11 +409,27 @@ void meshChunk(const World& world, const Chunk& chunk,
                             }
                         }
 
-                        // Emit exposed wall strip whenever my top rises above neighbor's top.
+                        // Matching top edges do not imply a solid neighbor below its cap:
+                        // mining a cubic cell beneath a higher neighboring cap exposes this
+                        // column's stretched side. Keep the full side, as for a cliff; the
+                        // neighboring solid blocks hide the portions outside the excavation.
+                        bool neighborUndercut = false;
+                        if (nsy > sy) {
+                            const float highestEdge = std::max(myTopA, myTopB);
+                            for (int y = sy; y < nsy && (float)y < highestEdge - 1e-4f; ++y) {
+                                if (world.getBlock(nx, y, nz) == AIR) {
+                                    neighborUndercut = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        // Emit exposed wall strip whenever my top rises above neighbor's top
+                        // or mining exposes rock beneath that neighbor's still-intact cap.
                         // Always anchor the wall bottom flush to myBot (= sy) so sloped cliffs never
                         // leave triangular sky holes when one corner dips below myBot and the other is above.
                         bool emittedWall = false;
-                        if ((myTopA > nTopA + 1e-4f || myTopB > nTopB + 1e-4f) &&
+                        if ((neighborUndercut || myTopA > nTopA + 1e-4f || myTopB > nTopB + 1e-4f) &&
                             ((myTopA - myBot) > 1e-4f || (myTopB - myBot) > 1e-4f)) {
                             float visBotA = std::max(myBot, std::min(myTopA, nTopA));
                             float visBotB = std::max(myBot, std::min(myTopB, nTopB));

@@ -98,8 +98,8 @@ __global__ void kEvalEdges(AdaptiveMeshGPU mesh, SDFSceneGPU scene, RefinementPa
     if (K >= 3 && maxAbsD > params.errorThreshold * 0.35f) {
         float step = 0.35f / (float)(K - 1);
         for (int r = 0; r < 2; ++r) {
-            float tL = clampf(bestT - step, 0.15f, 0.85f);
-            float tR = clampf(bestT + step, 0.15f, 0.85f);
+            float tL = sdfClampf(bestT - step, 0.15f, 0.85f);
+            float tR = sdfClampf(bestT + step, 0.15f, 0.85f);
             float dL = fabsf(evalSDFDist(mix3(p0, p1, tL), scene));
             float dR = fabsf(evalSDFDist(mix3(p0, p1, tR), scene));
             if (dL > maxAbsD) { maxAbsD = dL; bestT = tL; }
@@ -123,7 +123,7 @@ __global__ void kEvalEdges(AdaptiveMeshGPU mesh, SDFSceneGPU scene, RefinementPa
         // Only split if the material seam lies genuinely inside the edge (not already sitting on an endpoint!)
         if (rawT >= 0.08f && rawT <= 0.92f) {
             flags |= EDGE_IS_MAT_SEAM;
-            seamT = clampf(rawT, 0.12f, 0.88f);
+            seamT = sdfClampf(rawT, 0.12f, 0.88f);
             float seamErr = edgeLen * 0.25f;
             if (seamErr > effectiveError) {
                 effectiveError = seamErr;
@@ -138,7 +138,7 @@ __global__ void kEvalEdges(AdaptiveMeshGPU mesh, SDFSceneGPU scene, RefinementPa
     if (dot3(n0, n1) < 0.75f && edgeLen > params.minEdgeLength * 3.0f) {
         flags |= EDGE_IS_CREASE;
         // Estimate chordal error across sharp normal turn
-        float creaseErr = (1.0f - clampf(dot3(n0, n1), -1.0f, 1.0f)) * edgeLen * 0.08f;
+        float creaseErr = (1.0f - sdfClampf(dot3(n0, n1), -1.0f, 1.0f)) * edgeLen * 0.08f;
         if (creaseErr > effectiveError && maxAbsD > params.errorThreshold * 0.25f) {
             effectiveError = creaseErr;
         }
@@ -146,7 +146,7 @@ __global__ void kEvalEdges(AdaptiveMeshGPU mesh, SDFSceneGPU scene, RefinementPa
 
     // Clamp split parameter slightly away from endpoints to protect triangle aspect ratio
     if (!(flags & EDGE_IS_MAT_SEAM)) {
-        bestT = clampf(bestT, 0.22f, 0.78f);
+        bestT = sdfClampf(bestT, 0.22f, 0.78f);
     }
     float3 pStart = mix3(p0, p1, bestT);
 

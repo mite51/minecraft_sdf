@@ -294,7 +294,7 @@ void SDFLandscape::invalidateBounds(float minX, float minZ, float maxX, float ma
         for (int cx = cx0; cx <= cx1; ++cx) {
             if (Chunk* c = terrain.find(cx, cz)) {
                 c->dirty = true;
-                if (urgent && c->mesh != nullptr) c->urgent = true;
+                if (urgent && (c->mesh != nullptr || c->terrainResident)) c->urgent = true;
             }
         }
     }
@@ -304,7 +304,7 @@ void SDFLandscape::invalidateAllSDFChunks() {
     for (const auto& kv : m_byChunk) {
         if (Chunk* c = terrain.find(kv.first.first, kv.first.second)) {
             c->dirty = true;
-            if (c->mesh != nullptr) c->urgent = true;
+            if (c->mesh != nullptr || c->terrainResident) c->urgent = true;
         }
     }
 }
@@ -374,7 +374,8 @@ void SDFLandscape::removePrimitive(int id) {
 void SDFLandscape::setTerrainPaint(int wx, int wz, Finish f) {
     state.terrainPaint[{wx, wz}] = f;
     if (Chunk* c = terrain.find(wx >> 4, wz >> 4)) {
-        c->finish[(wz & 15) * CHUNK_SIZE + (wx & 15)] = (uint8_t)f;
+        auto& finish = c->finish[(wz & 15) * CHUNK_SIZE + (wx & 15)];
+        if (finish != (uint8_t)f) { finish = (uint8_t)f; ++c->revision; }
     }
     invalidateBounds((float)wx, (float)wz, (float)(wx + 1), (float)(wz + 1));
 }
@@ -436,7 +437,8 @@ void SDFLandscape::applyStateToWorldChunk(Chunk& c) {
     for (const auto& kv : state.terrainPaint) {
         int wx = kv.first.first, wz = kv.first.second;
         if (wx >= x0 && wx < x0 + CHUNK_SIZE && wz >= z0 && wz < z0 + CHUNK_SIZE) {
-            c.finish[(wz - z0) * CHUNK_SIZE + (wx - x0)] = (uint8_t)kv.second;
+            auto& finish = c.finish[(wz - z0) * CHUNK_SIZE + (wx - x0)];
+            if (finish != (uint8_t)kv.second) { finish = (uint8_t)kv.second; ++c.revision; }
         }
     }
     for (const auto& ve : state.voxelEdits) {
@@ -446,6 +448,7 @@ void SDFLandscape::applyStateToWorldChunk(Chunk& c) {
             c.set(lx, ve.y, lz, ve.material);
             if (ve.material == AIR && c.shapedY[lz * CHUNK_SIZE + lx] == ve.y) {
                 c.shapedY[lz * CHUNK_SIZE + lx] = -1;
+                ++c.revision;
             }
         }
     }

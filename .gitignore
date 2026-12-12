@@ -4,3 +4,9 @@ imgui.ini
 *.obj
 *.user
 .vs/
+
+# Legacy generated benchmark output locations; runners now use build/benchmarks/.
+/benchmarks/results/
+/benchmarks/runtime-results/
+/benchmarks/RESULTS.md
+/benchmarks/RUNTIME_RESULTS.md

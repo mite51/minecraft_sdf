@@ -7,12 +7,16 @@ A standalone C++17, **Vulkan**, and **CUDA 12.8** terrain and SDF construction s
 
 ## Unified Terrain + SDF Architecture (Option B)
 
-- **Untouched chunks** mesh on CPU using the fast heightmapped voxel mesher (`src/terrain_mesh.cpp`).
-- **SDF-affected chunks** (any chunk within 1.6 blocks of an SDF primitive's padded AABB) evaluate a unified GPU signed distance field (`src/sdf/SDFEval.cuh`):
-  1. Exact piecewise-linear terrain heightfield matching neighboring CPU chunks triangle-for-triangle,
+- **Ordinary terrain** meshes in batched **64×64 GPU render chunks**, using a resident CUDA source cache and CUDA/Vulkan shared vertex/index buffers (`src/terrain_gpu.cu`). Geometry stays on the GPU through rendering. `--cpu-terrain` selects the original 16-block CPU mesher and upload path for comparison.
+- Voxel storage, picking, edits and the save format retain their 16-block partitions. World height/block generation still runs on the CPU. The render radius keeps its original 16-block units; GPU coverage rounds outward to complete 64-block render chunks.
+- **SDF-affected 16-block chunks** (any chunk within 1.6 blocks of an SDF primitive's padded AABB) evaluate a unified GPU signed distance field (`src/sdf/SDFEval.cuh`):
+  1. Exact piecewise-linear terrain heightfield matching the neighboring ordinary terrain's top triangles,
   2. Local mined/placed voxel overrides,
   3. Overlapping SDF primitives applied in **strict authored order** (so you can carve a hillside cave and build arches/pillars inside it).
 - Each SDF chunk extracts with a horizontal halo, exports crease-split normals + upward rim-probed grass/snow/moss fringes directly into Vulkan's 32-byte `Vertex` layout (`src/mesh/VulkanExport.cu`), and clips cleanly to `[0, 16] × [0, 16]` with watertight boundary terrain snapping (`src/mesh/ChunkSDFEngine.cpp`).
+- SDF partitions are masked out of the ordinary GPU meshes, with skirts retained at their boundaries. The existing adaptive SDF path still performs its clipping/readback and Vulkan upload.
+
+See the [changelog](CHANGELOG.md) for measured performance and fixes, and [benchmark instructions](benchmarks/README.md) to reproduce the comparisons. The GPU path currently uses Windows external-memory/semaphore interop; `--cpu-terrain` is available when that interop is unsupported.
 
 ## Starter Showcase
 
@@ -41,7 +45,7 @@ Launch `build/Release/MineCraftSDF.exe` (or run `build.bat`):
 
 ## Build & Verification
 
-Requires CMake 3.20+, Visual Studio 2022 (C++17), CUDA Toolkit 12.8+, and the Vulkan SDK (`VULKAN_SDK`). GLFW, Dear ImGui, `stb_image.h`, and all material assets are bundled.
+Requires Python 3, CMake 3.20+, Visual Studio 2022 (C++17), CUDA Toolkit 12.8+, and the Vulkan SDK (`VULKAN_SDK`). GLFW, Dear ImGui, `stb_image.h`, and all material assets are bundled.
 
 ```powershell
 cmake -B build
@@ -51,7 +55,4 @@ ctest --test-dir build -C Release --output-on-failure --verbose
 .\build\Release\MineCraftSDF.exe --radius 5 --benchmark
 ```
 
-### Verified RTX 4090 Results
-- `SDFTests` (`ctest`): **100% pass** — order-preserving terrain carving + interior solid + cutter picking, `0` topology integrity errors (`TopoErr = 0`), `RMS ≈ 0.011` blocks, Stage 3.5 Flexi-GN polish, watertight `[0, 16]` chunk clipping, and `world.sdf` round-trip.
-- Vulkan + CUDA `--smoke 60` (`--radius 5`): **16.40 ms/frame** (VSync 60 Hz), 9 active SDF chunks (`3.91 ms` CUDA build for a 3,738-tri chunk).
-- Live cross-chunk SDF cutter edit (`--benchmark --radius 5`): **median 33.47 ms / p95 34.98 ms** through full two-chunk CUDA rebuild + Vulkan GPU frame completion.
+Enable `BUILD_TERRAIN_BENCHMARKS` for the full resident GPU integration suite and benchmark executables; see [benchmark instructions](benchmarks/README.md). Performance findings are recorded in [CHANGELOG.md](CHANGELOG.md).

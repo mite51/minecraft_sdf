@@ -2,6 +2,7 @@
 #include "sdf_scenes.h"
 #include "sdf_world.h"
 #include "sdf/SDFEval.cuh"
+#include "terrain_mining_fixture.h"
 
 #include <cmath>
 #include <cstdio>
@@ -17,7 +18,16 @@
 } while (0)
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::puts("=== MineCraftSDF Tests ===");
+
+    try {
+        TerrainMiningFixture::checkCpuUndercuts();
+        TerrainMiningFixture::checkNaturalUndercut();
+        std::puts("  [PASS] Mountain undercut walls in all directions across chunk boundaries");
+    } catch(const std::exception& e) {
+        std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;
+    }
 
     // 1. Unified Terrain + Ordered CSG (carve hillside, then add stone pillar inside the cavity!)
     {

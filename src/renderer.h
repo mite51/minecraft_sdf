@@ -5,17 +5,26 @@
 
 #include <cstdint>
 #include <vector>
+#include <memory>
 
 #include "vecmath.h"
 #include "vertex.h"
 
 struct GLFWwindow;
+struct SharedMeshStorage;
+struct ResidentMeshBatch {
+    std::shared_ptr<SharedMeshStorage> storage;
+    void* cudaVertices = nullptr;
+    void* cudaIndices = nullptr;
+    void* cudaReady = nullptr;
+};
 
 struct Mesh {
     VkBuffer buffer = VK_NULL_HANDLE; // vertices followed by indices
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize indexOffset = 0;
     uint32_t indexCount = 0;
+    std::shared_ptr<SharedMeshStorage> shared;
 };
 
 struct DrawItem {
@@ -49,12 +58,15 @@ public:
     // textures: `layerCount` square RGBA8 images of `texSize` pixels, back to back.
     // textures: the block texture layers. sprites: the stamped sprite layers (see sprites.h). Both RGBA8.
     void init(GLFWwindow* window, const std::vector<uint8_t>& textures, int texSize, int layerCount,
-              const std::vector<uint8_t>& sprites, int spriteSize, int spriteCount);
+              const std::vector<uint8_t>& sprites, int spriteSize, int spriteCount, bool residentTerrain = false);
     void shutdown();
     void waitIdle() { vkDeviceWaitIdle(device_); }
 
     Mesh* createMesh(const std::vector<Vertex>& vertices, const std::vector<uint32_t>& indices);
     void destroyMesh(Mesh* mesh); // safe while frames are in flight (deferred)
+    ResidentMeshBatch createResidentBatch(uint32_t vertices, uint32_t indices);
+    Mesh* createResidentView(const ResidentMeshBatch& batch, uint32_t firstIndex, uint32_t indexCount);
+    void publishResidentBatch(const ResidentMeshBatch& batch);
 
     void drawFrame(const FrameParams& params, const std::vector<DrawItem>& items,
                    const std::vector<LineVertex>& worldLines, const std::vector<LineVertex>& hudLines);
@@ -132,6 +144,8 @@ private:
     uint64_t frameCounter_ = 0;
     bool resized_ = false;
     bool hasFillModeNonSolid_ = false;
+    bool residentTerrain_ = false;
+    std::vector<std::shared_ptr<SharedMeshStorage>> pendingResident_;
 
     struct Retired {
         uint64_t frame;

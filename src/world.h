@@ -65,9 +65,15 @@ struct Chunk {
     bool dirty = true;                      // needs (re)meshing
     bool urgent = false;                    // edited by the player: remesh this frame
     Mesh* mesh = nullptr;
+    bool terrainResident = false; // represented by a shared 64-block GPU mesh
+    uint64_t revision = 1; // changes to the CPU source data, separate from mesh invalidation
+    uint64_t identity = 0; // distinguishes unload/reload at the same coordinates
 
     uint8_t get(int x, int y, int z) const { return blocks[(y * CHUNK_SIZE + z) * CHUNK_SIZE + x]; }
-    void set(int x, int y, int z, uint8_t b) { blocks[(y * CHUNK_SIZE + z) * CHUNK_SIZE + x] = b; }
+    void set(int x, int y, int z, uint8_t b) {
+        auto& cell = blocks[(y * CHUNK_SIZE + z) * CHUNK_SIZE + x];
+        if (cell != b) { cell = b; ++revision; }
+    }
 };
 
 // The continuous terrain surface (pure function of position).

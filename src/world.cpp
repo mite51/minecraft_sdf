@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <atomic>
 
 #include "noise.h"
 
@@ -164,6 +165,8 @@ Chunk *World::generate(int cx, int cz) {
         return existing;
     auto owned = std::make_unique<Chunk>();
     Chunk &c = *owned;
+    static std::atomic<uint64_t> nextIdentity{1};
+    c.identity = nextIdentity.fetch_add(1, std::memory_order_relaxed);
     c.cx = cx;
     c.cz = cz;
     c.blocks.assign((size_t)CHUNK_SIZE * CHUNK_SIZE * CHUNK_HEIGHT, AIR);

@@ -11,6 +11,8 @@
 #include <exception>
 #include <string>
 #include <vector>
+#include <memory>
+#include <set>
 
 #include "renderer.h"
 #include "sdf_editor.h"
@@ -19,6 +21,7 @@
 #include "sprites.h"
 #include "textures.h"
 #include "world.h"
+#include "terrain_gpu.h"
 
 namespace {
 
@@ -27,6 +30,8 @@ struct App {
     Renderer renderer;
     SDFEditor editor;
     World& world = editor.land.terrain;
+    bool gpuTerrain = true;
+    std::unique_ptr<GpuTerrain> terrainGpu;
 
     Vec3 camPos{20.5f, 65.0f, -290.5f};
     float yaw = 0.0f, pitch = -0.12f;
@@ -37,6 +42,8 @@ struct App {
     int renderRadius = 8;
     bool baseline = false, benchmark = false;
     int smokeFrames = 0;
+    bool streamSmoke = false;
+    int lastSmokeStep = -1;
     bool wireframe = false;
     MaterialMode materialMode = MaterialMode::Generated;
 
@@ -107,7 +114,7 @@ void buildOffsets(App& app) {
               });
 }
 
-bool streamChunks(App& app) {
+bool streamCpuChunks(App& app) {
     using clock = std::chrono::steady_clock;
     const auto start = clock::now();
     auto overBudget = [&] {
@@ -158,7 +165,75 @@ bool streamChunks(App& app) {
     return complete;
 }
 
+bool streamChunks(App& app) {
+    if(!app.gpuTerrain)return streamCpuChunks(app);
+    const auto start=std::chrono::steady_clock::now();
+    auto overBudget=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()>8.0;};
+    int ccx=floorToInt(app.camPos.x)>>4,ccz=floorToInt(app.camPos.z)>>4;
+    std::vector<std::pair<int,int>> targets;
+    std::set<std::pair<int,int>> seen;
+    int radius2=app.renderRadius*app.renderRadius;
+    for(auto o:app.offsets)if(o.first*o.first+o.second*o.second<=radius2) {
+        auto tile=std::make_pair((ccx+o.first)>>2,(ccz+o.second)>>2);
+        if(seen.insert(tile).second)targets.push_back(tile);
+    }
+    // Full 64-block render chunks plus a 16-block halo for shared terrain data.
+    std::set<std::pair<int,int>> needed;
+    for(auto tile:targets)for(int z=-1;z<=4;++z)for(int x=-1;x<=4;++x)
+        needed.insert({tile.first*4+x,tile.second*4+z});
+    for(auto it=app.world.chunks.begin();it!=app.world.chunks.end();) {
+        auto& c=*it->second;
+        if(needed.count({c.cx,c.cz})){++it;continue;}
+        app.renderer.destroyMesh(c.mesh);it=app.world.chunks.erase(it);
+    }
+    app.terrainGpu->retain(app.renderer,targets);
+    bool complete=true;
+    for(auto tile:targets)for(int z=-1;z<=4;++z)for(int x=-1;x<=4;++x) {
+        int cx=tile.first*4+x,cz=tile.second*4+z;
+        if(app.world.find(cx,cz))continue;
+        complete=false;
+        if(!overBudget())app.editor.land.prepareTerrainChunk(*app.world.generate(cx,cz));
+    }
+    std::vector<std::pair<int,int>> jobs;
+    for(auto tile:targets) {
+        bool ready=true,dirty=!app.terrainGpu->contains(tile.first,tile.second),urgent=false;
+        for(int z=-1;z<=4;++z)for(int x=-1;x<=4;++x) {
+            Chunk* c=app.world.find(tile.first*4+x,tile.second*4+z);
+            if(!c){ready=false;continue;}
+            if(x>=0&&x<4&&z>=0&&z<4){dirty|=c->dirty;urgent|=c->urgent;}
+        }
+        if(!ready){complete=false;continue;}
+        if(!dirty)continue;
+        complete=false;
+        if(!urgent&&(overBudget()||jobs.size()>=4))continue;
+        jobs.push_back(tile);
+    }
+    app.terrainGpu->build(app.editor.land,app.renderer,jobs);
+    for(auto tile:jobs)for(int z=0;z<4;++z)for(int x=0;x<4;++x) {
+        auto& c=*app.world.find(tile.first*4+x,tile.second*4+z);
+        if(app.editor.land.isSDFChunk(c.cx,c.cz)) {
+            if(c.dirty||!c.mesh)remeshChunk(app,c);
+            c.terrainResident=false;
+        }else {
+            app.renderer.destroyMesh(c.mesh);c.mesh=nullptr;c.terrainResident=true;
+        }
+        c.dirty=c.urgent=false;
+    }
+    // An urgent edit can be fully rebuilt above. Report the resulting state,
+    // rather than keeping the streamer unready for the frame that did the work.
+    complete=true;
+    for(auto tile:targets) {
+        if(!app.terrainGpu->contains(tile.first,tile.second))return false;
+        for(int z=0;z<4;++z)for(int x=0;x<4;++x) {
+            auto* c=app.world.find(tile.first*4+x,tile.second*4+z);
+            if(!c||c->dirty)complete=false;
+        }
+    }
+    return complete;
+}
+
 void releaseWorld(App& app) {
+    if(app.terrainGpu)app.terrainGpu->clear(app.renderer);
     for (auto& kv : app.world.chunks)
         app.renderer.destroyMesh(kv.second->mesh);
     app.world.chunks.clear();
@@ -221,7 +296,11 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--pos" && i + 3 < argc) {
+        if (arg == "--cpu-terrain") {
+            app.gpuTerrain=false;
+        } else if (arg == "--gpu-terrain") {
+            app.gpuTerrain=true;
+        } else if (arg == "--pos" && i + 3 < argc) {
             app.camPos.x = std::stof(argv[++i]);
             app.camPos.y = std::stof(argv[++i]);
             app.camPos.z = std::stof(argv[++i]);
@@ -243,8 +322,11 @@ int main(int argc, char** argv) {
             app.baseline = true;
         } else if (arg == "--smoke" && i + 1 < argc) {
             app.smokeFrames = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--stream-smoke" && i + 1 < argc) {
+            app.smokeFrames = std::max(1, std::atoi(argv[++i]));
+            app.streamSmoke = true;
         } else {
-            std::puts("Options: --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames");
+            std::puts("Options: --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames");
             return 1;
         }
     }
@@ -288,6 +370,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    if(app.smokeFrames)glfwWindowHint(GLFW_VISIBLE,GLFW_FALSE);
     if (app.smokeFrames) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     app.window = glfwCreateWindow(1280, 720, "MineCraftSDF", nullptr, nullptr);
     if (!app.window) {
@@ -319,7 +402,8 @@ int main(int argc, char** argv) {
     int exitCode = 0;
     try {
         app.renderer.init(app.window, generateBlockTextures(), TEX_SIZE, TEX_COUNT,
-                          loadSprites(), SPRITE_SIZE, SPRITE_COUNT);
+                          loadSprites(), SPRITE_SIZE, SPRITE_COUNT, app.gpuTerrain);
+        if(app.gpuTerrain)app.terrainGpu=std::make_unique<GpuTerrain>((2*app.renderRadius+3)/4+8);
         styleSDFPalette();
         buildOffsets(app);
         setMouseCapture(app, !app.smokeFrames);
@@ -473,6 +557,10 @@ int main(int argc, char** argv) {
             app.leftPressed = app.rightPressed = app.middlePressed = false;
 
             double editStart = 0;
+            if(app.streamSmoke && measured>0 && measured%12==0 && app.lastSmokeStep!=measured) {
+                app.camPos.x+=64.f;
+                app.lastSmokeStep=measured;
+            }
             if (app.benchmark && warmed) {
                 SDFPrimitive moved = benchCutter;
                 moved.position.x += float((measured % 9) - 4) * 0.15f;
@@ -504,6 +592,11 @@ int main(int argc, char** argv) {
                 Vec3 mx2 = mn + Vec3((float)CHUNK_SIZE, (float)CHUNK_HEIGHT, (float)CHUNK_SIZE);
                 if (boxVisible(frustum, mn, mx2))
                     items.push_back({c.mesh, mn});
+            }
+            if(app.terrainGpu)for(auto tile:app.terrainGpu->tiles()) {
+                if(!tile.mesh)continue;
+                Vec3 mn{float(tile.x*64),0,float(tile.z*64)};
+                if(boxVisible(frustum,mn,mn+Vec3(64,float(CHUNK_HEIGHT),64)))items.push_back({tile.mesh,mn});
             }
 
             worldLines.clear();
@@ -561,16 +654,19 @@ int main(int argc, char** argv) {
                                     editTimes[editTimes.size() / 2],
                                     editTimes[(size_t)(0.95 * (editTimes.size() - 1))]);
                     }
+                    if(app.terrainGpu)std::printf("Resident terrain: %llu batches, %llu input bytes uploaded, %llu count bytes read back, 0 geometry bytes read back.\n",
+                        (unsigned long long)app.terrainGpu->batches,(unsigned long long)app.terrainGpu->uploadedBytes,(unsigned long long)app.terrainGpu->readbackBytes);
+                    std::fflush(stdout);
                     glfwSetWindowShouldClose(app.window, 1);
                 }
             }
         }
-        releaseWorld(app);
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Fatal: %s\n", ex.what());
         exitCode = 1;
     }
 
+    releaseWorld(app);
     app.renderer.shutdown();
     glfwDestroyWindow(app.window);
     glfwTerminate();
