@@ -173,25 +173,25 @@ inline std::vector<uint8_t> generateTreeTextures() {
                 }
                 continue;
             }
-            // One leaf: a pointed oval (birch narrower, maple wider and lobed)
-            // with a darker midrib, stem at the bottom.
-            float halfW = sheet == CARDS_BIRCH ? 4.0f : (sheet == CARDS_MAPLE ? 6.5f : 5.0f);
-            float lr = sheet == CARDS_MAPLE ? 0.80f : 0.62f, lg = sheet == CARDS_MAPLE ? 0.74f : 0.68f, lb = 0.56f;
-            int lean = (int)(rnd(var, sheet, 371) * 3.0f) - 1;
-            for (int y = 1; y < 14; ++y) {
-                float t = (13.0f - (float)y) / 12.0f; // 0 at the base, 1 at the tip
-                float w = halfW * std::sin(3.14159f * std::pow(t, 0.8f));
-                if (sheet == CARDS_MAPLE) w *= 0.8f + 0.35f * std::fabs(std::sin(t * 9.0f)); // lobes
-                int cx = 8 + (lean * (13 - y)) / 13;
-                for (int x = 0; x < 16; ++x) {
-                    float d = std::fabs((float)x + 0.5f - (float)cx);
-                    if (d > w) continue;
-                    float sh = (0.88f + 0.2f * rnd(x, y, seed)) * (x < cx ? 1.06f : 0.92f);
-                    if (d < 0.6f) sh *= 0.78f; // midrib
-                    px(x, y, lr * sh, lg * sh, lb * sh);
+            // A stepped central twig with alternating leaves, legible at 16px.
+            int lean = var % 3 - 1;
+            for (int y = 1; y < 16; ++y) {
+                int cx = 8 + lean * (15 - y) / 8;
+                px(cx, y, 0.44f, 0.39f, 0.27f);
+            }
+            for (int bud = 0; bud < 6; ++bud) {
+                int y = 14 - 2 * bud;
+                int side = ((bud + var) & 1) ? -1 : 1;
+                int cx = 8 + lean * (15 - y) / 8;
+                int len = (sheet == CARDS_BIRCH ? 4 : 6) - bud / 3;
+                for (int k = 1; k <= len; ++k) {
+                    int width = k > 1 && k < len ? 1 : 0;
+                    for (int dy = -width; dy <= width; ++dy) {
+                        float shade = 0.9f + 0.17f * rnd(k, bud, seed) - dy * 0.07f;
+                        px(cx + side * k, y - k / 2 + dy, 0.64f * shade, 0.70f * shade, 0.56f * shade);
+                    }
                 }
             }
-            for (int y = 14; y < 16; ++y) px(8, y, 0.42f, 0.36f, 0.26f); // stem
         }
     // Transparent pixels take the layer's average colour so mips don't darken edges.
     for (int layer = TREE_TEX_CARDS_BROADLEAF; layer < CLASSIC_TREE_LAYER_COUNT; ++layer) {

@@ -23,14 +23,14 @@ See the [changelog](CHANGELOG.md) for measured performance and fixes, and [bench
 Launch `build/Release/MineCraftSDF.exe` (or run `build.bat`):
 
 1. **Hillside Arched Stone Workshop & Grotto** (starting view): A smooth-subtracted hillside dugout, rounded-brick workshop straddling a chunk border, arched doorway with torus stone molding, editable arched window cutter, curved vaulted mossy plank roof, twisted ashlar pillar, amber glass lantern, smooth-blended mossy boulders, and a carved hillside cave tunnel.
-2. **Round Watchtower & Curved Stone Arch Bridge** (press **F6** or launch with `--tower`): A hollow cylindrical ashlar watchtower on a hexagonal plinth with arched lookout openings, conical snowy spire roof, beacon lantern, and a curved stone arch bridge smoothly blended into the slope.
+2. **Round Watchtower & Curved Stone Arch Bridge** (press **6** or launch with `--tower`): A hollow cylindrical ashlar watchtower on a hexagonal plinth with arched lookout openings, conical snowy spire roof, beacon lantern, and a curved stone arch bridge smoothly blended into the slope.
 
 ## Controls
 
 | Control | Action |
 |---|---|
 | `WASD`, `Space` / `Shift`, `Ctrl` | Fly, rise / descend, boost speed |
-| `Tab` / `I` (or `` ` `` / `F1`) | Cycle **Build / Paint / Mine** / open **SDF Inspector & GPU Engine** panel |
+| `Tab` / `I` (or `` ` `` / `1`) | Cycle **Build / Paint / Mine** / open **SDF Inspector & GPU Engine** panel |
 | Build `Left` / `Right` click | Select SDF solid or cutter opening (or drag 6 resize handles) / place SDF |
 | `Alt` + drag | Slide selected SDF (`Alt+X` vertical, `Alt+Z` depth); `Esc` cancels |
 | `Q` / `C` / `G` | Cycle SDF shape (13 primitives) or topper / cycle CSG op (`Union`, `Subtract`, `Smooth Union`, `Smooth Subtract`) / cycle snap grid |
@@ -39,9 +39,16 @@ Launch `build/Release/MineCraftSDF.exe` (or run `build.bat`):
 | Mine `Left` / `Right` | Mine or place a 1×1×1 block (carves both terrain and SDF structures, digs down to bedrock) |
 | `1–8`, wheel, middle click | Select or sample solid material (13 materials including Cut Stone, Brick, Cloth, Gilt, Amber Glass) |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
-| `Ctrl+S` (`F5`) / `Ctrl+L` (`F9`) | Save / load `world.sdf` |
-| `O` (`F6`) | Toggle between Hillside Workshop and Watchtower & Arch Bridge overlooks |
+| `Ctrl+S` (`5`) / `Ctrl+L` (`9`) | Save / load `world.sdf` |
+| `O` (`6`) | Toggle between Hillside Workshop and Watchtower & Arch Bridge overlooks |
+| `2` | Toggle the tree lab |
 | `F` / `T` / `V` | Toggle wireframe / cycle material packs / toggle VSync |
+
+Oak and spruce use instanced leaf clumps, with fewer cards at a distance. Mined trees use voxel-aware foliage. For worlds created with an earlier `--tree-lod` mode, use `--tree-lod clumps` to reproduce the original prototype tree layout.
+
+Open the Inspector with `I` and adjust **Fog distance** from **0.5x to 4x** (default **1x**) to move the fog closer or farther away. You can also launch with `--fog-distance 2` for twice the default distance. This setting applies for the current session. Increase `--radius` (2–40 chunks) to load more terrain if the terrain edge becomes visible.
+
+The Inspector also has a **Generation distance** slider (2–40 chunks, or 32–640 blocks) that changes the terrain generation and rendering radius during play. Larger distances stream in gradually; extra neighboring chunks support seamless meshing. `--radius` sets the starting value. **RAM** shows the application's resident memory and **Private** shows its committed private memory on Windows, updated twice per second; these figures exclude GPU memory. The loaded chunk count includes the extra neighboring chunks.
 
 ## Build & Verification
 

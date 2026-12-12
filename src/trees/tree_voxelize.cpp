@@ -121,6 +121,11 @@ void leafVoxels(const TreeSkeleton& t, const Box& box, const std::function<void(
 
 } // namespace
 
+void forEachTreeLeaf(const TreeSkeleton& t, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                     const std::function<void(int, int, int)>& visit) {
+    leafVoxels(t, {minX, minY, minZ, maxX, maxY, maxZ}, [&](int x, int y, int z, bool) { visit(x, y, z); });
+}
+
 void forEachTreeVoxel(const TreeSkeleton& t, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
                       const std::function<void(int, int, int, bool)>& fn) {
     Box box{std::max(minX, floorToInt(t.boundsMin.x) - 1), std::max(minY, std::max(0, floorToInt(t.boundsMin.y) - 1)),

@@ -30,7 +30,7 @@ inline const char* treeAgeName(int age) {
 }
 
 // Envelope the canopy is shaped into (scales limb length by height on the tree).
-enum class CanopyShape : uint8_t { Dome, Oval, Clumps, ConeTiers, FlatTop, Ball };
+enum class CanopyShape : uint8_t { Dome, Oval, Clumps, ConeTiers, Spindle, Ball };
 
 enum TreeBarkId : uint8_t { BARK_OAK = 0, BARK_BIRCH, BARK_CONIFER, BARK_SMOOTH, BARK_COUNT };
 enum TreeEndGrainId : uint8_t { ENDGRAIN_LIGHT = 0, ENDGRAIN_CONIFER, ENDGRAIN_COUNT };
@@ -62,7 +62,7 @@ struct TreeSpecies {
     float taper;               // radius at the top of the leader, as a fraction of base
     float lean;                // max lean of the trunk axis (radians)
     float curve;               // lateral S-curve amplitude, fraction of height
-    int rootFlares;            // short roots splaying into the ground
+    int legacyRootCount;       // reserved random draws for seed compatibility
 
     // ---- branching --------------------------------------------------------
     TreeRange forkHeight;      // fraction of height where limbs start
@@ -80,7 +80,6 @@ struct TreeSpecies {
     float clumpSquash;         // Y radius / XZ radius
     int clumpsPerTip;
     float clumpNoise;          // surface wobble amount for the canopy density
-    bool fillCanopy;           // add filler clumps around the leader so the dome reads solid
 
     // ---- materials --------------------------------------------------------
     TreeBarkId bark;

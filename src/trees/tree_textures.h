@@ -38,7 +38,8 @@ constexpr int TREE_CARD_VARIANTS = 4;
 // The 512px tree array (binding 3): baked TREE_TEX_COUNT layers, generated
 // TREE_TEX_COUNT layers, then the procedural pack's CARDS_COUNT card sheets.
 constexpr int TREE_PROCEDURAL_CARDS_BASE = 2 * TREE_TEX_COUNT;
-constexpr int TREE_TEXTURE_ARRAY_LAYERS = TREE_PROCEDURAL_CARDS_BASE + CARDS_COUNT;
+constexpr int TREE_OAK_SPRAY_LAYER = TREE_PROCEDURAL_CARDS_BASE + CARDS_COUNT;
+constexpr int TREE_TEXTURE_ARRAY_LAYERS = TREE_OAK_SPRAY_LAYER + 1;
 
 // Classic (16px) tree layers: the 8 surface layers, then one layer per card
 // sheet and variant.

@@ -278,15 +278,19 @@ void sampleSprite(const uint8_t* spr, float u, float v, float out[4]) {
     }
 }
 
-// One 512px card sheet: four 256px variants, each a single leaf (or needle
-// sprig) stamped from the sprites, made light and nearly grey so the tree
-// tint supplies the hue.
-void composeCardSheet(int sheet, const std::vector<uint8_t>& sprites, uint8_t* out) {
+// Four shoot silhouettes per sheet, assembled from the source leaf or needle sprite.
+void composeCardSheet(int sheet, const std::vector<uint8_t>& sprites, uint8_t* out, bool oak = false) {
     const int N = MATERIAL_SIZE, Q = N / 2;
     const size_t spriteBytes = (size_t)SPRITE_SIZE * SPRITE_SIZE * 4;
     const uint8_t* leaf = sprites.data() + spriteBytes * SPRITE_LEAF;
     const uint8_t* needle = sprites.data() + spriteBytes * SPRITE_NEEDLE;
-    std::vector<float> img((size_t)N * N * 4, 0.0f); // premultiplied
+    const bool mask = sheet != CARDS_NEEDLE;
+    if (mask) {
+        // Keep white RGB even in transparent texels so filtered edges stay neutral.
+        std::fill_n(out, (size_t)N * N * 4, uint8_t{255});
+        for (size_t i = 0; i < (size_t)N * N; ++i) out[4 * i + 3] = 0;
+    }
+    std::vector<float> img(mask ? 0 : (size_t)N * N * 4, 0.0f); // premultiplied needle sprites
     auto over = [&](int x, int y, const float src[4]) {
         if (x < 0 || y < 0 || x >= N || y >= N || src[3] <= 0) return;
         float* d = &img[((size_t)y * N + x) * 4];
@@ -305,20 +309,73 @@ void composeCardSheet(int sheet, const std::vector<uint8_t>& sprites, uint8_t* o
                 float u = lx / size + 0.5f, v = 1.0f + ly / size;
                 if (mirror) u = 1.0f - u;
                 float c[4];
-                sampleSprite(spr, u, v, c);
+                if (sheet != CARDS_NEEDLE) {
+                    // Rounded lobes widen toward the tip, with a narrow petiole at the base.
+                    if (v <= 0.02f || v >= 0.98f) continue;
+                    float t = (0.98f - v) / 0.96f;
+                    float midrib = 0.50f + 0.035f * std::sin(4.0f * t);
+                    float dxLeaf = u - midrib;
+                    float lobes = std::cos(18.0f * t + (dxLeaf > 0 ? 0.65f : 0.0f));
+                    float width = 0.012f + std::pow(std::sin(3.141593f * t), 0.65f) *
+                                  (0.22f + 0.11f * t) * (0.92f + 0.08f * lobes);
+                    if (!oak) {
+                        float outline = std::sin(3.141593f * t);
+                        if (sheet == CARDS_MAPLE)
+                            width = outline * (0.29f + 0.16f * std::cos(16.0f * t));
+                        else
+                            width = outline * (sheet == CARDS_BIRCH ? 0.31f : 0.20f) * (1.24f - 0.5f * t);
+                    }
+                    if (std::fabs(dxLeaf) > width) continue;
+                    out[((size_t)y * N + x) * 4 + 3] = 255;
+                    continue;
+                } else {
+                    sampleSprite(spr, u, v, c);
+                }
                 over(x, y, c);
             }
     };
     auto rnd = [&](int a, int b) { return hash01(a, b, 900u + (uint32_t)sheet); };
     for (int var = 0; var < TREE_CARD_VARIANTS; ++var) {
         const int qx = (var & 1) * Q, qy = (var >> 1) * Q;
+        if (sheet != CARDS_NEEDLE) {
+            // A dense middle and a few isolated leaves at the edge keep the
+            // silhouette broken even when several cards overlap in a crown.
+            const int blades = sheet == CARDS_BIRCH ? 56 : 44;
+            for (int i = 0; i < blades; ++i) {
+                int seed = var * blades + i;
+                float az = 2.3999632f * i + 0.95f * rnd(seed, 0);
+                float radius = 0.40f * std::pow((i + rnd(seed, 4)) / blades, 0.76f);
+                float cx = qx + Q * (0.5f + radius * std::cos(az));
+                float cy = qy + Q * (0.5f + radius * std::sin(az));
+                float angle = az + 2.1f * (rnd(seed, 1) - 0.5f);
+                float size = Q * (0.13f + 0.075f * rnd(seed, 2));
+                stamp(leaf, cx - 0.5f * size * std::sin(angle), cy + 0.5f * size * std::cos(angle),
+                      size, angle, rnd(seed, 3) < 0.5f, qx, qy);
+            }
+            continue;
+        }
         const float baseX = qx + Q * 0.5f, baseY = qy + Q * 0.97f;
-        // One leaf (or one needle sprig) per variant, stem at the bottom middle,
-        // each variant leaning and sized a little differently.
-        float ang = 0.35f * (rnd(var, 1) - 0.5f);
-        float size = Q * (sheet == CARDS_BIRCH ? 0.80f : 0.92f) * (0.92f + 0.08f * rnd(var, 2));
-        stamp(sheet == CARDS_NEEDLE ? needle : leaf, baseX, baseY, size, ang, (var & 1) != 0, qx, qy);
+        const uint8_t* spr = sheet == CARDS_NEEDLE ? needle : leaf;
+        float lean = (rnd(var, 1) - 0.5f) * 0.38f;
+        auto stemX = [&](float t) { return baseX + lean * Q * t * t; };
+        const float stem[4] = {0.34f, 0.29f, 0.19f, 1.0f};
+        for (int y = 0; y < Q * 0.70f; ++y) {
+            int x = (int)stemX((float)y / Q);
+            for (int dx = -1; dx <= 1; ++dx) over(x + dx, (int)baseY - y, stem);
+        }
+        constexpr int pairs = 3;
+        for (int pair = 0; pair < pairs; ++pair) {
+            float t = (float)pair / pairs;
+            for (int side : {-1, 1}) {
+                float h = 0.10f + 0.62f * t + (side > 0 ? 0.055f : 0.0f);
+                float size = Q * (0.47f - 0.17f * t) * (0.90f + 0.10f * rnd(var + side, pair));
+                float ang = side * (1.03f - 0.35f * t) + lean;
+                stamp(spr, stemX(h), baseY - Q * h, size, ang, side < 0, qx, qy);
+            }
+        }
+        stamp(spr, stemX(0.67f), baseY - Q * 0.67f, Q * 0.29f, lean, false, qx, qy);
     }
+    if (mask) return;
     // Un-premultiply, neutralise colour, brighten to the tint's expected average.
     double lumSum = 0, wSum = 0;
     for (size_t i = 0; i < (size_t)N * N; ++i) {
@@ -340,7 +397,7 @@ void composeCardSheet(int sheet, const std::vector<uint8_t>& sprites, uint8_t* o
         }
         float r = img[i * 4] / a, g = img[i * 4 + 1] / a, b = img[i * 4 + 2] / a;
         float l = 0.30f * r + 0.59f * g + 0.11f * b;
-        float k = sheet == CARDS_MAPLE ? 0.15f : 0.30f; // maple tints vary most, so keep it greyest
+        constexpr float k = 0.30f;
         float rr = (l + k * (r - l)) * gain, gg = (l + k * (g - l)) * gain, bb = (l + k * (b - l)) * gain;
         o[0] = to8(rr);
         o[1] = to8(gg);
@@ -399,6 +456,7 @@ std::vector<uint8_t> loadTreeTextures(const std::vector<uint8_t>& materials, con
     std::vector<uint8_t> composed((size_t)CARDS_COUNT * layerBytes);
     for (int sheet = 0; sheet < CARDS_COUNT; ++sheet) composeCardSheet(sheet, sprites, composed.data() + sheet * layerBytes);
     std::memcpy(data.data() + (size_t)TREE_PROCEDURAL_CARDS_BASE * layerBytes, composed.data(), composed.size());
+    composeCardSheet(CARDS_BROADLEAF, sprites, data.data() + TREE_OAK_SPRAY_LAYER * layerBytes, true);
 
     for (int pack = 0; pack < 2; ++pack) {
         uint8_t* out = data.data() + (size_t)pack * TREE_TEX_COUNT * layerBytes;

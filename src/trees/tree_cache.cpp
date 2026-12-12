@@ -17,6 +17,12 @@ size_t TreeCache::KeyHash::operator()(const TreeKey& k) const {
     return (size_t)h;
 }
 
+const TreeSkeleton& TreeCache::prototype(const TreeKey& key) {
+    auto [it, fresh] = prototypes_.try_emplace(key.canopyPrototype());
+    if (fresh) it->second = buildTreeSkeleton(key.species, 137u + (key.seed % 5) * 101u, {}, key.age);
+    return it->second;
+}
+
 const TreeSkeleton& TreeCache::get(const TreeKey& key) {
     ++clock_;
     auto it = entries_.find(key);
@@ -28,7 +34,17 @@ const TreeSkeleton& TreeCache::get(const TreeKey& key) {
     if (entries_.size() >= capacity_) evict();
     ++builds_;
     Entry& e = entries_[key];
-    e.tree = buildTreeSkeleton(key.species, key.seed, key.rootPosition(), key.age);
+    if (useCanopyPrototypes && key.canopyPrototypeSpecies()) {
+        e.tree = prototype(key);
+        Vec3 offset = key.rootPosition();
+        e.tree.root += offset;
+        e.tree.boundsMin += offset;
+        e.tree.boundsMax += offset;
+        for (auto& n : e.tree.nodes) n.p += offset;
+        for (auto& c : e.tree.clumps) c.center += offset;
+    } else {
+        e.tree = buildTreeSkeleton(key.species, key.seed, key.rootPosition(), key.age);
+    }
     e.lastUse = clock_;
     return e.tree;
 }

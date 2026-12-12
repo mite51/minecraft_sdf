@@ -17,7 +17,7 @@
 
 // Furthest a tree's wood or leaves reach from its trunk (large oak).
 // A chunk must consider trees rooted up to this far outside its edges.
-constexpr int TREE_REACH = 12;
+constexpr int TREE_REACH = 24; // includes the longest forked oak limbs and their outer shoots
 
 struct TreeBiome {
     float temperature = 0; // 0 cold .. 1 warm (falls with altitude)

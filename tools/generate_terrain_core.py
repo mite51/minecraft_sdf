@@ -10,9 +10,11 @@ import sys
 root = pathlib.Path(__file__).resolve().parents[1]
 mesh = (root / 'src/terrain_mesh.cpp').read_text()
 helpers = mesh[mesh.index('inline int8_t packNorm'):mesh.index('} // namespace')]
-body = mesh[mesh.index('            const int wx = ox + lx;'):mesh.index('\nvoid appendTreesOnly')]
-assert body.endswith('        }\n    }\n}\n')
-body = body[:-len('        }\n    }\n}\n')]
+start = mesh.index('            const int wx = ox + lx;')
+# Skeleton bark and canopy are CPU/instanced meshes, outside the column loop.
+body = mesh[start:mesh.index('    emitTreeBark(world, chunk, nullptr, outVerts, outIndices);', start)]
+assert body.endswith('        }\n    }\n')
+body = body[:-len('        }\n    }\n')]
 core = helpers + '''\nvoid meshColumn(const World& world, const Chunk& chunk, int lx, int lz,
 std::vector<Vertex>& outVerts, std::vector<uint32_t>& outIndices) {
 const int ox = chunk.cx * CHUNK_SIZE, oz = chunk.cz * CHUNK_SIZE;
@@ -34,6 +36,7 @@ vec = re.sub(r'^(    )?(inline )?(Vec3\(|Vec3\(\)|Vec3 operator|Vec3& operator|f
 vec = vec.replace('std::sqrt', 'sqrtf').replace('std::floor', 'floorf').replace('HD Vec3() = default;', 'HD Vec3() {}')
 blocks = (root / 'src/blocks.h').read_text()
 blocks = blocks[blocks.index('enum Block'):].replace('inline const BlockInfo&', 'HD inline BlockInfo').replace('static const BlockInfo', 'const BlockInfo')
+blocks = re.sub(r'^inline (bool|uint8_t) ', r'HD inline \1 ', blocks, flags=re.M)
 world = (root / 'src/world.cpp').read_text()
 shape = world[world.index('ColumnShape World::columnShape'):]
 shape = shape.replace('ColumnShape World::columnShape', 'HD inline ColumnShape World::columnShape').replace('void World::blockTopHeights', 'HD inline void World::blockTopHeights')

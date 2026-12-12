@@ -4,11 +4,13 @@
 #include "sdf/SDFEval.cuh"
 #include "terrain_mining_fixture.h"
 #include "trees/tree_cache.h"
+#include "trees/clump_batch_cache.h"
 #include "trees/tree_placement.h"
 #include "trees/tree_voxelize.h"
 #include "trees/tree_mesher.h"
 #include "trees/tree_textures.h"
 #include "terrain_mesh.h"
+#include <array>
 #include <chrono>
 #include <map>
 #include <set>
@@ -41,6 +43,46 @@ int main() {
         std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;
     }
 
+    {
+        SDFLandscape land;
+        TreeKey key{TREE_OAK, 1, 8, 48, 8, AGE_ADULT};
+        size_t nearBatch = 2 * (land.terrain.trees.get(key).clumps.front().seed % 5);
+        Mesh mesh;
+        mesh.cardRanges = {{0, 6, 0}, {6, 6, -1}};
+        Chunk chunk{};
+        chunk.mesh = &mesh;
+        chunk.treeKeys = {key};
+        ClumpBatchCache cache;
+        ClumpBatches batches;
+        cache.add(chunk, land.terrain.trees);
+        Mesh residentTerrain;
+        std::vector<DrawItem> view{{&mesh, {}}, {&residentTerrain, {}}};
+        Vec3 eye = key.rootPosition();
+        auto& draw = cache.update(eye, land, view, batches);
+        CHECK(draw[0].selectCards && draw[0].visibleCards[0].first == 6 && batches[nearBatch].visible.size() == 1,
+              "A near tree replaces only its own cards");
+        CHECK(draw.size()==2 && draw[1].mesh==&residentTerrain && !draw[1].selectCards,
+              "Resident terrain without tree ownership passes through the clump cache");
+        auto revision = cache.revision;
+        cache.update(eye + Vec3(1,0,0), land, {}, batches);
+        CHECK(batches[nearBatch].visible.empty() && cache.revision == revision, "Culling keeps instance storage");
+        cache.update(eye, land, view, batches);
+        CHECK(batches[nearBatch].visible.size() == 1 && cache.revision == revision, "Returning to view reuses instances");
+        eye.x += 200;
+        cache.update(eye, land, view, batches);
+        CHECK(batches[nearBatch+1].visible.size() == 1 && cache.revision == ++revision, "Crossing the LOD boundary repacks");
+        land.setVoxelEdit(key.x, key.y, key.z, AIR);
+        cache.update(eye, land, view, batches);
+        CHECK(!draw[0].selectCards && batches[nearBatch+1].instances.empty() && cache.revision == ++revision,
+              "A mined tree immediately returns to chunk geometry");
+        land.setState({});
+        cache.update(eye, land, view, batches);
+        CHECK(draw[0].selectCards && cache.revision == ++revision, "Restoring world state restores the clump");
+        cache.remove(&mesh);
+        cache.update(eye, land, {}, batches);
+        CHECK(batches[nearBatch+1].instances.empty() && cache.revision == ++revision, "Unloading drops resident instances");
+    }
+
     // 0. Tree skeletons: deterministic, well-formed, sized as the species says; cache reuses them.
     {
         auto same = [](const TreeSkeleton& a, const TreeSkeleton& b) {
@@ -69,12 +111,37 @@ int main() {
                 CHECK(same(a, b), "Tree skeleton must be deterministic for (species, seed, root)");
                 CHECK(!a.segments.empty() && a.segments[0].parent == -1, "Segment 0 must be the trunk");
                 CHECK(!a.clumps.empty(), "Every tree needs foliage");
+                int trunkPieces = 0;
                 for (size_t i = 0; i < a.segments.size(); ++i) {
                     const TreeSegment& s = a.segments[i];
+                    CHECK(s.kind == SEG_TRUNK || s.kind == SEG_LIMB || s.kind == SEG_TWIG,
+                          "Every species grows only trunk, limbs and twigs");
                     CHECK(s.nodeCount >= 2, "Segments are polylines of at least 2 nodes");
                     CHECK(s.parent < (int)i, "Parents must come before children");
-                    for (uint32_t n = 0; n < s.nodeCount; ++n)
-                        CHECK(a.node(s, n).r > 0.0f && std::isfinite(a.node(s, n).p.y), "Nodes need a finite position and positive radius");
+                    CHECK(s.level <= 2, "Tree branches may fork only once after leaving the trunk");
+                    if (s.kind == SEG_TRUNK) trunkPieces += s.nodeCount - 1;
+                    for (uint32_t n = 0; n < s.nodeCount; ++n) {
+                        bool pointed = (s.level > 0 || sp == TREE_OAK) && n + 1 == s.nodeCount && !s.square;
+                        CHECK((pointed ? a.node(s, n).r == 0.0f : a.node(s, n).r > 0.0f) &&
+                              std::isfinite(a.node(s, n).p.y), "Only natural tips taper to zero radius");
+                    }
+                }
+                if (sp == TREE_OAK) CHECK(trunkPieces >= 2 && trunkPieces <= 4, "Oak trunk needs two to four pieces");
+                if (sp == TREE_PINE || sp == TREE_SPRUCE) {
+                    const int tipY = floorToInt(a.root.y + a.height);
+                    bool topNeedles = false, overTop = false;
+                    forEachTreeLeaf(a, floorToInt(a.boundsMin.x), tipY - 2, floorToInt(a.boundsMin.z),
+                                    floorToInt(a.boundsMax.x), tipY, floorToInt(a.boundsMax.z),
+                                    [&](int, int, int) { topNeedles = true; });
+                    forEachTreeLeaf(a, floorToInt(a.boundsMin.x), tipY + 2, floorToInt(a.boundsMin.z),
+                                    floorToInt(a.boundsMax.x), tipY + 6, floorToInt(a.boundsMax.z),
+                                    [&](int, int, int) { overTop = true; });
+                    CHECK(topNeedles, "Conifers need foliage up to the trunk tip at every growth stage");
+                    CHECK(!overTop, "Conifer foliage must not rise past the leader tip");
+                    for (const auto& limb : a.segments)
+                        if (limb.level == 1)
+                            CHECK(a.node(limb, 0).p.y >= a.root.y + 0.5f * a.height,
+                                  "Conifer branches should start in the upper half of the tree");
                 }
                 const TreeRange& hr = a.giant ? spec.largeHeight : spec.height;
                 if (a.age >= AGE_ADULT) CHECK(a.height >= hr.lo && a.height <= hr.hi, "Height must come from the species range");
@@ -157,40 +224,58 @@ int main() {
         auto cellOf = [](int v) { return (int)std::floor((float)v / 16.0f); };
         for (const PlacedTree* p : treeList) grid[chunkKey(cellOf(p->key.x), cellOf(p->key.z))].push_back(p);
         for (const PlacedTree* p : treeList) {
-            float sa = treeSpacing(p->key.species, p->key.age);
+            // Stands pack trees up to 15% tighter than the base spacing.
+            float sa = 0.85f * treeSpacing(p->key.species, p->key.age);
             for (int dz = -1; dz <= 1; ++dz)
                 for (int dx = -1; dx <= 1; ++dx) {
                     auto it = grid.find(chunkKey(cellOf(p->key.x) + dx, cellOf(p->key.z) + dz));
                     if (it == grid.end()) continue;
                     for (const PlacedTree* o : it->second) {
                         if (o == p) continue;
-                        float sb = treeSpacing(o->key.species, o->key.age);
+                        float sb = 0.85f * treeSpacing(o->key.species, o->key.age);
                         float need = std::max(sa, sb);
                         float ddx = (float)(o->key.x - p->key.x), ddz = (float)(o->key.z - p->key.z);
                         CHECK(ddx * ddx + ddz * ddz >= need * need - 1e-3f, "Trees must respect species spacing");
                     }
                 }
         }
-        // Old generator's tree count over the same area (6-block cells).
-        int oldCount = 0;
-        for (int gz = Z0 / 6; gz < Z1 / 6; ++gz)
-            for (int gx = X0 / 6; gx < X1 / 6; ++gx) {
-                uint32_t h = hash2i(gx, gz, 977);
-                int tx = gx * 6 + 1 + (int)(h % 4), tz = gz * 6 + 1 + (int)((h >> 8) % 4);
-                if ((float)((h >> 16) & 0xFF) / 255.0f > 0.03f + 0.38f * forestDensity((float)tx, (float)tz)) continue;
-                if (grassTopY(tx, tz, true) >= 0) ++oldCount;
+        // Forests and plains: count trees per 32x32 cell. Plenty of cells are
+        // open (at most a lone tree), forest cells are dense, and large trees
+        // sit in the dense cells while saplings and young trees favour thinner ones.
+        const int CW = (X1 - X0) / 32, CH = (Z1 - Z0) / 32;
+        std::vector<int> perCell((size_t)CW * CH, 0), grassCell((size_t)CW * CH, 0);
+        for (const PlacedTree* p : treeList) ++perCell[(size_t)((p->key.z - Z0) / 32) * CW + (p->key.x - X0) / 32];
+        int open = 0, dense = 0, land = 0;
+        for (int cz = 0; cz < CH; ++cz)
+            for (int cx = 0; cx < CW; ++cx) {
+                if (grassTopY(X0 + cx * 32 + 16, Z0 + cz * 32 + 16, true) < 0) continue; // water, rock, snow
+                ++land;
+                int n = perCell[(size_t)cz * CW + cx];
+                open += n <= 1;
+                dense += n >= 14;
             }
-        float ratio = (float)trees / (float)std::max(1, oldCount);
-        std::printf("  Placement over 1024x1024: %d trees (old generator %d, ratio %.2f), %d bushes\n", trees, oldCount,
-                    ratio, counts[TREE_BUSH]);
+        double largeDensity = 0, youngDensity = 0;
+        int largeN = 0, youngN = 0;
+        for (const PlacedTree* p : treeList) {
+            int n = perCell[(size_t)((p->key.z - Z0) / 32) * CW + (p->key.x - X0) / 32];
+            if (p->key.age == AGE_LARGE) { largeDensity += n; ++largeN; }
+            if (p->key.age <= AGE_YOUNG) { youngDensity += n; ++youngN; }
+        }
+        largeDensity /= std::max(1, largeN);
+        youngDensity /= std::max(1, youngN);
+        std::printf("  Placement over 1024x1024: %d trees, %d bushes; 32x32 land cells: %d, open %d (%.0f%%), dense %d (%.0f%%)\n",
+                    trees, counts[TREE_BUSH], land, open, 100.0 * open / std::max(1, land), dense,
+                    100.0 * dense / std::max(1, land));
         for (int i = 0; i < TREE_SPECIES_COUNT; ++i) std::printf("    %-6s %d\n", treeSpecies(i).name, counts[i]);
-        std::printf("    by age: %d sapling, %d young, %d adult, %d large\n", ages[0], ages[1], ages[2], ages[3]);
+        std::printf("    by age: %d sapling, %d young, %d adult, %d large; trees per cell around large %.1f, around young %.1f\n",
+                    ages[0], ages[1], ages[2], ages[3], largeDensity, youngDensity);
         CHECK(ages[AGE_SAPLING] > 0 && ages[AGE_YOUNG] > 0 && ages[AGE_ADULT] > 0 && ages[AGE_LARGE] > 0,
               "Every age should appear");
-        // Main layer about the old density, plus an understory of saplings / young trees.
-        CHECK(ratio > 1.2f && ratio < 2.2f, "Tree density should be the old generator's plus a bounded understory");
+        CHECK(open > land / 4, "At least a quarter of the land should be open plains");
+        CHECK(dense > land / 8, "Forests should be dense");
+        CHECK(largeDensity > youngDensity, "Large trees grow deep in stands; young trees and saplings toward the edges");
         for (int i = 0; i < TREE_SPECIES_COUNT; ++i) CHECK(counts[i] > 0, "Every species should appear somewhere");
-        std::puts("  [PASS] Tree placement: seamless, banded, spaced, density matches");
+        std::puts("  [PASS] Tree placement: seamless, banded, spaced, forests and plains");
     }
 
     // 0c. Tree voxelization: every tree's wood is one face-connected piece that
@@ -296,7 +381,7 @@ int main() {
                 for (int dz = -1; dz <= 2; ++dz)
                     for (int dx = -1; dx <= 2; ++dx)
                         if (dx < 0 || dx > 1 || dz < 0 || dz > 1)
-                            CHECK(!wood.count({dx, y, dz}) || y == 40, "Large trunks stay inside their 2x2 (above the root flare)");
+                            CHECK(!wood.count({dx, y, dz}), "Large trunks stay inside their 2x2 base");
             }
         }
         std::puts("  [PASS] Tree voxelization: connected wood, order-independent chunks, 2x2 large trunks");
@@ -373,11 +458,150 @@ int main() {
         std::puts("  [PASS] Bark mesher: masked spans, capped cuts, finite geometry");
     }
 
+    // A clump alone is insufficient: wood masking must leave visible needle cards at the tip.
+    {
+        World w;
+        Chunk& chunk = *w.generate(0, 0);
+        for (uint32_t seed = 0; seed < 80; ++seed) {
+            TreeKey key{TREE_SPRUCE, seed, 8, 40, 8, (uint8_t)(seed % AGE_COUNT)};
+            chunk.treeKeys = {key};
+            std::fill(chunk.blocks.begin(), chunk.blocks.end(), AIR);
+            const auto& tree = w.trees.get(key);
+            voxelizeTree(tree, chunk);
+            std::vector<Vertex> verts;
+            std::vector<uint32_t> indices;
+            emitTreeCanopy(w, chunk, nullptr, verts, indices);
+            const auto& tuft = tree.clumps.back();
+            bool visibleTip = false, overTip = false;
+            const float tipY = tuft.center.y + tuft.radii.y; // the tuft tops out at the leader tip
+            for (size_t i = 0; i + 3 < verts.size(); i += 4) {
+                Vec3 center{};
+                for (size_t j = i; j < i + 4; ++j)
+                    center += Vec3(verts[j].pos[0], verts[j].pos[1], verts[j].pos[2]) * 0.25f;
+                bool nearAxis = std::hypot(center.x - tuft.center.x, center.z - tuft.center.z) < tuft.radii.x;
+                if (nearAxis && center.y > tipY - 1.5f) visibleTip = true;
+                if (center.y > tipY + 0.6f) overTip = true;
+            }
+            CHECK(visibleTip, "Voxelized spruce must render needles up to the leader tip");
+            CHECK(!overTip, "Spruce needles must not rise past the leader tip");
+        }
+    }
+
+    // Instanced crowns align with the corresponding prototype-layout trees.
+    {
+        TreeCache cache;
+        cache.useCanopyPrototypes = true;
+        for (auto species : {TREE_OAK, TREE_SPRUCE})
+            for (uint8_t age = 0; age < AGE_COUNT; ++age)
+                for (uint32_t variant = 0; variant < 5; ++variant) {
+                    TreeKey key{(uint8_t)species, variant, 22, 48, -17, age};
+                    const auto& prototype = cache.prototype(key);
+                    TreeKey other = key;
+                    other.seed += 5;
+                    other.x += 50;
+                    CHECK(&cache.prototype(other) == &prototype, "Placements should share a canopy prototype");
+                    const auto& placed = cache.get(other);
+                    CHECK(placed.clumps.size() == prototype.clumps.size(), "LOD clumps must match near geometry");
+                    for (size_t i = 0; i < placed.clumps.size(); ++i)
+                        CHECK(length(placed.clumps[i].center - other.rootPosition() - prototype.clumps[i].center) < .001f,
+                              "Near and far crowns must align in world space");
+                }
+    }
+
+    // Mine through the same edit API as the game. Both species must fall back to
+    // chunk cards, and no card may remain anchored in the opened leaf voxel.
+    for (auto species : {TREE_OAK, TREE_SPRUCE}) {
+        SDFLandscape land;
+        land.terrain.trees.useCanopyPrototypes = true;
+        Chunk& chunk = *land.terrain.generate(0, 0);
+        TreeKey key{(uint8_t)species, 3, 8, 72, 8, AGE_ADULT};
+        chunk.treeKeys = {key};
+        std::fill(chunk.blocks.begin(), chunk.blocks.end(), AIR);
+        const auto& tree = land.terrain.trees.get(key);
+        voxelizeTree(tree, chunk);
+        std::vector<Vertex> v;
+        std::vector<uint32_t> idx;
+        emitTreeCanopy(land.terrain, chunk, nullptr, v, idx);
+        CHECK(v.size() >= 4 && !land.state.hasTreeEdit(tree.boundsMin, tree.boundsMax),
+              "Intact crowns should be eligible for instancing");
+        auto anchor = [&](size_t i) {
+            Vec3 sum;
+            for (size_t j = i; j < i+4; ++j) sum += Vec3(v[j].pos[0], v[j].pos[1], v[j].pos[2]);
+            sum = sum * .25f;
+            return std::array<int,3>{floorToInt(sum.x), floorToInt(sum.y), floorToInt(sum.z)};
+        };
+        auto cell = anchor(0);
+        CHECK(chunk.get(cell[0],cell[1],cell[2]) == TREE_LEAF, "Mine a live leaf voxel");
+        size_t before = v.size();
+        land.setVoxelEdit(cell[0],cell[1],cell[2],AIR);
+        CHECK(land.state.hasTreeEdit(tree.boundsMin, tree.boundsMax), "Mined trees must use the voxel-aware mesh");
+        v.clear(); idx.clear();
+        emitTreeCanopy(land.terrain, chunk, nullptr, v, idx);
+        CHECK(v.size() < before, "Mining should remove fallback cards");
+        for (size_t i = 0; i < v.size(); i += 4) CHECK(anchor(i) != cell, "Mined voxel has no card anchors");
+        for (unsigned variant = 0; variant < 5; ++variant) {
+            v.clear(); idx.clear();
+            buildLeafClumpMesh(species == TREE_SPRUCE, variant, v, idx);
+            CHECK(!idx.empty() && idx.size() % 18 == 0, "Sparse clump prefix contains complete cards");
+            for (auto index : idx) CHECK(index < v.size() && isTreeCardVertex(v[index]), "Clumps use cutout cards");
+        }
+    }
+
+    // A mined quarter of a giant oak cuts every overlapping piece of its solid wood.
+    {
+        World w;
+        std::vector<PlacedTree> grove;
+        // The nearest large oak to the old preview spot (placement moves with the stand maps).
+        placeTrees(-232, -531, 280, -19, w.settings.allowRaise, w.trees, grove);
+        const TreeKey* key = nullptr;
+        for (const auto& p : grove) {
+            if (p.key.age != AGE_LARGE || p.key.species != TREE_OAK) continue;
+            auto distance = [](const TreeKey& k) { return std::hypot(k.x - 23, k.z + 275); };
+            if (!key || distance(p.key) < distance(*key)) key = &p.key;
+        }
+        CHECK(key, "The area around the preview spot should contain a large oak");
+        int x = key->x + 1, y = key->y + 1, z = key->z + 1;
+        for (int dz = -1; dz <= 1; ++dz)
+            for (int dx = -1; dx <= 1; ++dx) w.generate((x >> 4) + dx, (z >> 4) + dz);
+        Chunk& ch = *w.find(x >> 4, z >> 4);
+        const TreeSkeleton& oak = w.trees.get(*key);
+        std::vector<Vertex> verts;
+        std::vector<uint32_t> idx;
+        emitLargeTreeWood(w, ch, oak, oak.root.y, nullptr, verts, idx, nullptr);
+        CHECK(!idx.empty(), "Expected intact oak bark");
+        for (const auto& v : verts) CHECK(v.layers[0] == TREE_TEX_BARK_OAK, "Intact oak has no internal cut faces");
+        CHECK(ch.get(x & 15, y, z & 15) == TREE_WOOD, "Test must cut a live quarter");
+        ch.set(x & 15, y, z & 15, AIR);
+        verts.clear(); idx.clear();
+        emitLargeTreeWood(w, ch, oak, oak.root.y, nullptr, verts, idx, nullptr);
+        int end = 0, split = 0;
+        for (size_t i = 0; i < idx.size(); i += 3) {
+            const Vertex& a = verts[idx[i]];
+            Vec3 center;
+            for (int j = 0; j < 3; ++j) {
+                const auto& p = verts[idx[i+j]].pos;
+                center += Vec3(p[0] - (x & 15), p[1] - y, p[2] - (z & 15)) * (1.0f/3.0f);
+            }
+            auto inside = [](float f) { return f > 1e-5f && f < 1-1e-5f; };
+            CHECK(!(inside(center.x) && inside(center.y) && inside(center.z)), "Bark or cap left inside mined quarter");
+            if (a.layers[0] == TREE_TEX_ENDGRAIN_LIGHT) {
+                if (a.normal[1]) ++end;
+                else ++split;
+            }
+        }
+        CHECK(end && split, "Mined oak has horizontal end grain and vertical split wood");
+        std::printf("  [PASS] Solid oak cut at (%d,%d,%d), %d end-grain and %d split triangles\n", x,y,z,end,split);
+    }
+
     // 0e. Canopy surface: closed across chunk borders, and carving a leaf voxel changes it.
     {
         World w;
         for (int cz = -13; cz <= -4; ++cz)
             for (int cx = -4; cx <= 5; ++cx) w.generate(cx, cz);
+        // Unowned leaf blocks still need a closed surface across chunk boundaries.
+        for (int x = 14; x <= 17; ++x)
+            for (int z = -130; z <= -127; ++z)
+                for (int y = 118; y < 121; ++y) w.find(x >> 4, z >> 4)->set(x & 15, y, z & 15, TREE_LEAF);
         struct Tri { Vec3 p[3]; };
         std::vector<Tri> tris;
         CanopyMeshStats total;
@@ -397,7 +621,7 @@ int main() {
                                               : (vv.layers[0] == TREE_TEX_CANOPY_BROADLEAF ||
                                                  vv.layers[0] == TREE_TEX_CANOPY_NEEDLE));
                     canopyTintOk &= vv.blend[1] > 20 && vv.blend[1] < 250;
-                    if (!card) layersSeen.insert(vv.layers[0]);
+                    if (card) layersSeen.insert(vv.layers[0]);
                 }
                 for (size_t i = 0; i < idx.size(); i += 3) {
                     if (isTreeCardVertex(v[idx[i]])) {
@@ -439,8 +663,10 @@ int main() {
         std::printf("  Canopy 6x6 chunks: %u verts, %u quads, %u leaf cards; %d interior edges checked, %d open\n",
                     total.vertices, total.quads, total.cards, checked, open);
         CHECK(total.cards > 100 && cardTris == 2 * (size_t)total.cards, "Leaf cards: two all-card triangles each");
-        CHECK(total.cards < total.vertices / 2, "Leaf cards: at most one per few surface cells");
-        CHECK(checked > 1000, "The patch should contain canopy surface to check");
+        CHECK(total.oakCards > 100, "Oak clumps should contain volumetric leaf sprays");
+        CHECK(total.cards - total.oakCards > 100 && layersSeen.size() >= 2, "Other species use distinct foliage sprays");
+        CHECK(checked > 100, "Unowned leaf blocks should generate a surface");
+        for (const auto& tri : tris) CHECK(tri.p[0].y > 116, "Generated crowns should consist entirely of sprays");
         CHECK(open == 0, "Canopy surface must be closed across chunk borders");
         CHECK(canopyMaterialOk, "Canopy vertices must carry FINISH_TREE and a canopy texture layer");
         CHECK(canopyTintOk, "Canopy vertices must carry a leaf tint");

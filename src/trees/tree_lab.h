@@ -1,6 +1,6 @@
 // Tree lab: a debug panel for tuning species. Builds skeletons at an anchor
-// point and draws them as overlay lines (trunk/limbs/twigs/roots, radius
-// rings, clump ellipsoids). Toggle with F2; press P while flying to move the
+// point and draws them as overlay lines (trunk/limbs/twigs, radius
+// rings, clump ellipsoids). Toggle with 2; press P while flying to move the
 // anchor to the block under the crosshair. The "World placement" section
 // overlays the trees the world generator places around the camera and shows
 // the biome and species suitability under the crosshair.
@@ -90,7 +90,7 @@ struct TreeLab {
         const ImGuiIO& io = ImGui::GetIO();
         ImGui::SetNextWindowPos({io.DisplaySize.x - 16.0f, 16.0f}, ImGuiCond_Always, {1.0f, 0.0f});
         ImGui::SetNextWindowSize({330, 0}, ImGuiCond_Always);
-        ImGui::Begin("Tree lab (F2)", &open, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove);
+        ImGui::Begin("Tree lab (2)", &open, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove);
 
         const char* names[TREE_SPECIES_COUNT];
         for (int i = 0; i < TREE_SPECIES_COUNT; ++i) names[i] = treeSpecies(i).name;
@@ -124,10 +124,9 @@ struct TreeLab {
         } else {
             ImGui::TextDisabled("Anchor %.1f %.1f %.1f  (P to move)", anchor.x, anchor.y, anchor.z);
             for (const TreeSkeleton& t : trees) {
-                int wood = 0, twig = 0, root = 0;
+                int wood = 0, twig = 0;
                 for (const TreeSegment& s : t.segments) {
                     if (s.kind == SEG_TWIG) ++twig;
-                    else if (s.kind == SEG_ROOT) ++root;
                     else ++wood;
                 }
                 Vec3 ext = t.boundsMax - t.boundsMin;
@@ -136,8 +135,8 @@ struct TreeLab {
                 ImGui::SameLine();
                 ImGui::Text("%s %s #%u  h %.1f  r %.2f", treeAgeName(t.age), treeSpecies(t.species).name, t.seed,
                             t.height, t.baseRadius);
-                ImGui::TextDisabled("   %d limbs  %d twigs  %d roots  %d clumps  %.0fx%.0fx%.0f",
-                                    wood, twig, root, (int)t.clumps.size(), ext.x, ext.y, ext.z);
+                ImGui::TextDisabled("   %d limbs  %d twigs  %d clumps  %.0fx%.0fx%.0f",
+                                    wood, twig, (int)t.clumps.size(), ext.x, ext.y, ext.z);
             }
         }
 
@@ -201,12 +200,12 @@ private:
     static void addTree(const TreeSkeleton& t, std::vector<LineVertex>& out, bool showRadii, bool showClumps,
                         bool showBounds) {
         static const float kTrunk[3] = {0.62f, 0.40f, 0.20f}, kLimb[3] = {0.90f, 0.58f, 0.25f},
-                           kTwig[3] = {0.98f, 0.88f, 0.42f}, kRoot[3] = {0.45f, 0.28f, 0.14f},
+                           kTwig[3] = {0.98f, 0.88f, 0.42f},
                            kBounds[3] = {0.5f, 0.6f, 0.9f};
         for (const TreeSegment& s : t.segments) {
             const float* col = s.kind == SEG_TRUNK ? kTrunk
                              : s.kind == SEG_LIMB  ? kLimb
-                             : s.kind == SEG_TWIG  ? kTwig : kRoot;
+                             : kTwig;
             for (uint32_t i = 1; i < s.nodeCount; ++i) line(out, t.node(s, i - 1).p, t.node(s, i).p, col);
             if (!showRadii || s.kind == SEG_TWIG) continue;
             for (uint32_t i = 0; i < s.nodeCount; ++i) {

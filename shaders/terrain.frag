@@ -625,6 +625,17 @@ Surf treeSurface(int layer, vec2 p, float fw) {
 }
 
 // ------------------------------------------------------------- overlays --
+vec4 treeBarkSample(int layer, vec2 p, float fw) {
+    if (pc.fogColor.a < .5) {
+        Surf s = treeSurface(layer, p, fw);
+        return vec4(pow(max(s.col, vec3(0)), vec3(2.2)), s.h);
+    }
+    if (pc.fogColor.a < 1.5) return vec4(texture(blockTextures, vec3(p, float(11 + layer))).rgb, 0.);
+    bool baked = pc.fogColor.a < 2.5;
+    vec4 texel = texture(treeTextures, vec3(p, float(layer) + (baked ? 0. : 12.)));
+    return vec4(texel.rgb, baked ? .08*texel.a : 0.);
+}
+
 float overlayMask(float w, vec2 p, float fw, float reach, float wander, float lumps, float teeth, float soft, uint seed) {
     if (w <= 0.0) return 0.0;
     float n = wander * fbm(p, 1.1, 2, fw, seed) + lumps * (0.6 * nz(p, 3.5, fw, seed + 5u) + 0.4 * nz(p, 9.0, fw, seed + 7u)) +
@@ -693,13 +704,31 @@ void main() {
         // UVs, canopies the world projection; blend.rgb is the tint.
         style = 0u;
         int tl = int(vLayers.x);
-        if (tl >= 8) {
+        if (vLayers.z == 2u && tl < 4) {
+            // One continuous bark projection over the unified trunk and its forks.
+            vec3 weights = pow(abs(normalize(vNormal)), vec3(4.));
+            weights /= max(dot(weights, vec3(1)), .0001);
+            vec4 bark = weights.x * treeBarkSample(tl, vec2(vWorld.z,-vWorld.y),fw)
+                      + weights.z * treeBarkSample(tl, vec2(vWorld.x,-vWorld.y),fw)
+                      + weights.y * treeBarkSample(tl, vWorld.xz,fw);
+            color = bark.rgb;
+            height = bark.a;
+        } else if (vLayers.z == 3u && (tl == 4 || tl == 5)) {
+            // Longitudinal grain along a freshly split vertical face.
+            float wander = fbm(vUV * vec2(.8,.24), 2., 3, fw, 411u);
+            float rings = sin(43. * (vUV.x + .065 * wander) + sin(vUV.y * 1.3));
+            float fibres = fbm(vUV * vec2(3.,.34), 6., 2, fw, 417u);
+            color = vec3(.53,.30,.12) * (.91 + .12*rings + .16*fibres);
+        } else if (tl >= 8) {
             // Leaf card: one 2x2 sheet per family, uv within the variant.
             uint variant = vLayers.w & 3u;
             vec2 cuv = (vec2(float(variant & 1u), float(variant >> 1)) + clamp(vUV, vec2(.004), vec2(.996))) * .5;
             vec4 t;
             float lod;
-            if (pc.fogColor.a < .5) {
+            if (vLayers.z == 1u) {
+                t = texture(treeTextures, vec3(cuv, 28.)); // TREE_OAK_SPRAY_LAYER
+                lod = textureQueryLod(treeTextures, cuv).y;
+            } else if (vLayers.z == 4u || pc.fogColor.a < .5) {
                 t = texture(treeTextures, vec3(cuv, float(24 + tl - 8)));
                 lod = textureQueryLod(treeTextures, cuv).y;
             } else if (pc.fogColor.a < 1.5) {
@@ -714,7 +743,10 @@ void main() {
 #ifdef CUTOUT
             // Mips average leaves into the background; boost alpha with
             // distance so far cards keep their coverage instead of thinning.
-            if (t.a * (1. + .35 * lod) < .5) discard;
+            vec3 plane = cross(dpx, dpy);
+            float facing = abs(dot(plane, normalize(pc.camPos.xyz - vWorld))) / max(length(plane), 1e-12);
+            float edgeFade = smoothstep(.035, .22, facing);
+            if (min(1., t.a * (1. + .35 * max(lod, 0.))) * edgeFade < .5) discard;
 #endif
             color = t.rgb;
         } else {
@@ -806,7 +838,8 @@ void main() {
         outColor = vec4(mix(fcol * light, pc.fogColor.rgb, fog), 1.);
         return;
     }
-    if(pc.fogColor.a<.5 || (pc.fogColor.a>=1.5 && pc.fogColor.a<2.5)) {
+    bool foliage = finish == 8u && vLayers.x >= 8u;
+    if(!foliage && (pc.fogColor.a<.5 || (pc.fogColor.a>=1.5 && pc.fogColor.a<2.5))) {
         vec3 r1=cross(dpy,n),r2=cross(n,dpx);
         float determinant=dot(dpx,r1);
         n=normalize(abs(determinant)*n-sign(determinant)*(dFdx(height)*r1+dFdy(height)*r2));
@@ -814,6 +847,10 @@ void main() {
     float sun=max(dot(n,pc.sunDir.xyz),0.);
     vec3 light=vec3(.5,.56,.68)*mix(.5,1.,.5+.5*n.y)+vec3(1.,.95,.84)*sun*.78;
     float fog=smoothstep(pc.camPos.w,pc.sunDir.w,length(vWorld-pc.camPos.xyz));
+    if (foliage) {
+        float wash = smoothstep(-.32, .81, dot(n, pc.sunDir.xyz));
+        light = mix(vec3(.34,.43,.53), vec3(1.27,1.23,1.04), wash);
+    }
     vec3 lit = color*light;
     if (style == 4u) lit += (1.-mask)*vec3(.78,.29,.045);
     outColor=vec4(mix(lit,pc.fogColor.rgb,fog),1.);

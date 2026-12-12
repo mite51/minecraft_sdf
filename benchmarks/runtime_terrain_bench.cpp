@@ -2,6 +2,7 @@
 #include <GLFW/glfw3.h>
 #include "renderer.h"
 #include "terrain_gpu.h"
+#include "terrain_mesh.h"
 #include "sdf_world.h"
 #include "sdf_scenes.h"
 #include "sprites.h"
@@ -36,7 +37,7 @@ int main(int argc,char** argv) {
         glfwWindowHint(GLFW_CLIENT_API,GLFW_NO_API);glfwWindowHint(GLFW_VISIBLE,GLFW_FALSE);
         window=glfwCreateWindow(960,540,"Terrain runtime benchmark",nullptr,nullptr);
         if(!window)throw std::runtime_error("Cannot create benchmark window");
-        renderer.init(window,generateBlockTextures(),TEX_SIZE,TEX_COUNT,loadSprites(),SPRITE_SIZE,SPRITE_COUNT,useGPU);
+        renderer.init(window,generateClassicTextures(),TEX_SIZE,CLASSIC_LAYER_COUNT,loadSprites(),SPRITE_SIZE,SPRITE_COUNT,useGPU);
         renderer.setVsync(false);
         int originX=scene=="mountain"?-64:0,originZ=scene=="mountain"?-384:-320;
         if(scene=="mining"){originX=-128;originZ=-448;}
@@ -79,7 +80,11 @@ int main(int argc,char** argv) {
                     }
                     c.terrainResident=false;
                 }else {
-                    renderer.destroyMesh(c.mesh);c.mesh=nullptr;c.terrainResident=true;
+                    if(force||c.dirty||!c.terrainResident) {
+                        TerrainMesh::meshGeneratedTrees(land.terrain,c,vertices,indices);
+                        renderer.destroyMesh(c.mesh);c.mesh=renderer.createMesh(vertices,indices);
+                    }
+                    c.terrainResident=true;
                 }
                 c.dirty=c.urgent=false;
             }

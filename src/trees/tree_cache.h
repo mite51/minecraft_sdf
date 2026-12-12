@@ -18,6 +18,8 @@ struct TreeKey {
     bool operator==(const TreeKey& o) const {
         return species == o.species && seed == o.seed && x == o.x && y == o.y && z == o.z && age == o.age;
     }
+    bool canopyPrototypeSpecies() const { return species == TREE_OAK || species == TREE_SPRUCE; }
+    unsigned canopyPrototype() const { return (species * AGE_COUNT + age) * 5 + seed % 5; }
     Vec3 rootPosition() const { return Vec3((float)x + 0.5f, (float)y, (float)z + 0.5f); }
 };
 
@@ -29,6 +31,9 @@ public:
     // until the next get() call that has to build a new tree.
     const TreeSkeleton& get(const TreeKey& key);
 
+    // Opt-in prototype world, fixed at startup so saved voxel edits retain their original layout.
+    bool useCanopyPrototypes = false;
+    const TreeSkeleton& prototype(const TreeKey& key);
     size_t size() const { return entries_.size(); }
     size_t builds() const { return builds_; }
     size_t hits() const { return hits_; }
@@ -45,6 +50,7 @@ private:
     void evict();
 
     std::unordered_map<TreeKey, Entry, KeyHash> entries_;
+    std::unordered_map<unsigned, TreeSkeleton> prototypes_;
     size_t capacity_;
     uint64_t clock_ = 0;
     size_t builds_ = 0, hits_ = 0;

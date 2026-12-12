@@ -4,8 +4,10 @@
 #include <unordered_map>
 
 #include "../world.h"
+#include "../noise.h"
 #include "tree_mesher.h"
 #include "tree_textures.h"
+#include "tree_voxelize.h"
 
 namespace {
 
@@ -17,7 +19,7 @@ constexpr int kStepsPerChunk = 24;
 constexpr int kNodeMargin = 2;  // grid nodes sampled beyond the chunk on each side
 constexpr int kVoxMargin = 2;   // leaf voxels read beyond the chunk on each side
 constexpr float kOccWeight = 0.7f, kClumpWeight = 0.3f;
-constexpr float kCardChance = 0.32f; // per owned surface cell
+constexpr float kCardChance = 0.40f; // per owned surface cell
 
 inline int8_t packNorm(float v) { return (int8_t)std::lround(clampf(v, -1.0f, 1.0f) * 127.0f); }
 
@@ -78,6 +80,12 @@ static_assert(kStepsPerChunk * 2 == CHUNK_SIZE * 3, "kStep must tile a chunk exa
 
 } // namespace
 
+static void meshCanopyField(int NX, int NY, int NZ, int giBase, int gjBase, int gkBase,
+                            float step, int margin, Vec3 origin, const std::vector<float>& D,
+                            const std::vector<float>& clump, const std::vector<int16_t>& owner,
+                            const std::vector<CanopyLook>& looks,
+                            std::vector<Vertex>& verts, std::vector<uint32_t>& idx, CanopyMeshStats* stats);
+
 void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<bool(float, float, float)>* skip,
                     std::vector<Vertex>& verts, std::vector<uint32_t>& idx, CanopyMeshStats* stats) {
     const int x0 = chunk.cx * CHUNK_SIZE, z0 = chunk.cz * CHUNK_SIZE;
@@ -116,9 +124,141 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
                 occAt(x, y, z) = 1;
             }
 
+    // Generated crowns use volumetric sprays. Keep the surface fallback for unowned leaf blocks.
+    std::vector<TreeKey> keys;
+    for (auto& row : nb.c)
+        for (const Chunk* ch : row) {
+            if (!ch) continue;
+            for (const TreeKey& k : ch->treeKeys)
+                if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
+        }
+    constexpr uint8_t generatedLeaf = 2;
+    const Vec3 sun = worldSunDirection();
+    for (const TreeKey& key : keys) {
+        const TreeSkeleton& t = world.trees.get(key);
+        forEachTreeLeaf(t, vx0, vy0, vz0, vx0 + VX - 1, vy0 + VY - 1, vz0 + VZ - 1,
+                        [&](int x, int y, int z) {
+                            uint8_t& voxel = occAt(x - vx0, y - vy0, z - vz0);
+                            if (voxel) voxel |= generatedLeaf;
+                        });
+    }
+    for (const TreeKey& key : chunk.treeKeys) {
+        const TreeSkeleton& t = world.trees.get(key);
+        const auto& species = treeSpecies(t.species);
+        const bool needles = species.leafCards == CARDS_NEEDLE;
+        const bool fineLeaves = t.species == TREE_BIRCH || t.species == TREE_BUSH;
+        const size_t treeSlot = &key - chunk.treeKeys.data();
+        const unsigned ownerTag = key.canopyPrototypeSpecies() && treeSlot < 65535
+                                      ? (unsigned)treeSlot + 1 : 0;
+        const float tintGain = needles ? LEAF_TINT_GAIN : 1.0f;
+        const float density = needles ? 18.0f : (t.species == TREE_ASH ? 22.0f : 32.0f);
+        const int densityScale = needles ? 1 : 2;
+        for (const TreeClump& cl : t.clumps) {
+            if (cl.center.x + cl.radii.x < x0 || cl.center.x - cl.radii.x >= x0 + CHUNK_SIZE ||
+                cl.center.z + cl.radii.z < z0 || cl.center.z - cl.radii.z >= z0 + CHUNK_SIZE) continue;
+            // A spiral distributes shoots around the twig tip without a grid.
+            // Stagger their depth so gaps reveal leaves behind the outer layer.
+            const int count = densityScale * std::max(14, (int)std::ceil(density * cl.radii.x * cl.radii.z));
+            float phase = 6.2831853f * cellRand(0, 0, 0, cl.seed);
+            for (int s = 0; s < count; ++s) {
+                float elevation = 1.0f - 2.0f * (s + 0.5f) / count;
+                float angle = phase + s * 2.3999632f;
+                float ring = std::sqrt(1.0f - elevation * elevation);
+                Vec3 radial(ring * std::cos(angle), elevation, ring * std::sin(angle));
+                float depth = 0.40f + 0.58f * cellRand(s, 1, 0, cl.seed);
+                Vec3 anchor = cl.center + Vec3(radial.x * cl.radii.x, radial.y * cl.radii.y, radial.z * cl.radii.z) * depth;
+                int x = floorToInt(anchor.x), y = floorToInt(anchor.y), z = floorToInt(anchor.z);
+                if (x < x0 || x >= x0 + CHUNK_SIZE || z < z0 || z >= z0 + CHUNK_SIZE ||
+                    y < vy0 || y >= vy0 + VY || !(occAt(x - vx0, y - vy0, z - vz0) & generatedLeaf)) continue;
+                // The nearest point on the actual curved limb sets the petiole side.
+                const TreeSegment& limb = t.segments[cl.segment];
+                Vec3 away = anchor - t.node(limb, 0).p;
+                for (uint32_t j = 1; j < limb.nodeCount; ++j) {
+                    Vec3 a = t.node(limb, j - 1).p;
+                    Vec3 span = t.node(limb, j).p - a;
+                    float u = clampf(dot(anchor - a, span) / std::max(1e-8f, dot(span, span)), 0, 1);
+                    Vec3 offset = (anchor - a) - span * u;
+                    if (dot(offset, offset) < dot(away, away)) away = offset;
+                }
+                // Midrib (texture up) points up, tilted out away from the limb
+                // with a little random swing. The blade faces out of the clump
+                // with only a slight lean toward the sun, so leaves don't all
+                // share one world-space orientation.
+                Vec3 awayH(away.x, 0.0f, away.z);
+                if (dot(awayH, awayH) < 1e-6f) awayH = Vec3(radial.x, 0.0f, radial.z);
+                if (dot(awayH, awayH) < 1e-6f) awayH = Vec3(std::cos(angle), 0.0f, std::sin(angle));
+                awayH = normalize(awayH);
+                float swingA = 6.2831853f * cellRand(s, 4, 0, cl.seed);
+                Vec3 swing(std::cos(swingA), 0.0f, std::sin(swingA));
+                // Oak leaves hang: tips point down and out instead of up and out.
+                // Others point up and out, about 40 degrees above horizontal on average.
+                const float tipUp = t.species == TREE_OAK ? -1.0f : 0.55f;
+                Vec3 along = normalize(Vec3(0, tipUp, 0) + awayH * (0.30f + 0.45f * cellRand(s, 5, 0, cl.seed)) + swing * 0.25f);
+                Vec3 facing = radial + sun * (0.15f + 0.15f * cellRand(s, 2, 0, cl.seed)) + swing * 0.35f;
+                Vec3 normal = facing - along * dot(facing, along);
+                if (dot(normal, normal) < 1e-6f) normal = cross(along, swing);
+                normal = normalize(normal);
+                if (needles) {
+                    Vec3 axis = t.node(limb, limb.nodeCount - 1).p - t.node(limb, 0).p;
+                    // A vertical limb (the leading shoot) has no outward direction of its
+                    // own: its needles splay out from the clump instead.
+                    Vec3 axisH(axis.x, 0, axis.z), radialH(radial.x, 0, radial.z);
+                    if (dot(axisH, axisH) < 0.04f * dot(axis, axis))
+                        axisH = dot(radialH, radialH) > 1e-6f ? radialH : Vec3(std::cos(angle), 0, std::sin(angle));
+                    Vec3 outward = normalize(axisH) + radial * 0.55f;
+                    float lift = t.species == TREE_SPRUCE ? -0.32f : 0.16f;
+                    if (limb.level == 0) {
+                        outward = Vec3(std::cos(angle), 0, std::sin(angle));
+                        lift = 0.65f + 0.5f * elevation;
+                    }
+                    along = normalize(Vec3(outward.x, lift, outward.z));
+                    normal = normalize(Vec3(0, 1, 0) - along * along.y);
+                }
+                Vec3 across = cross(along, normal);
+                float size = (fineLeaves ? 0.76f : 1.0f) * (0.93f + 0.36f * cellRand(s, 3, 0, cl.seed));
+                Vec3 base = anchor - Vec3((float)x0, 0, (float)z0) - along * (0.5f * size);
+                float light = clampf(0.08f + 0.18f * elevation + 0.85f * depth, 0.0f, 1.0f);
+                CanopyLook look;
+                look.layer = treeCardLayer(species.leafCards);
+                look.tint[0] = encodeTreeTint(t.leafTint[0] * tintGain * lerpf(0.77f, 1.26f, light));
+                look.tint[1] = encodeTreeTint(t.leafTint[1] * tintGain * lerpf(0.79f, 1.14f, light));
+                look.tint[2] = encodeTreeTint(t.leafTint[2] * tintGain * lerpf(0.85f, 1.00f, light));
+                const bool mirrored = cellRand(s, 6, 0, cl.seed) < 0.5f;
+                uint32_t start = (uint32_t)verts.size();
+                for (int corner = 0; corner < 4; ++corner) {
+                    bool right = corner == 1 || corner == 2, tip = corner >= 2;
+                    Vec3 p = base + across * ((right ? 0.5f : -0.5f) * size);
+                    if (tip) p += along * size;
+                    // Light the clump as an ellipsoid, independent of the card plane.
+                    Vec3 offset = p + Vec3((float)x0, 0, (float)z0) - cl.center;
+                    Vec3 gradient(offset.x / (cl.radii.x * cl.radii.x), offset.y / (cl.radii.y * cl.radii.y),
+                                  offset.z / (cl.radii.z * cl.radii.z));
+                    Vertex v = leafVert(p, normalize(gradient), look);
+                    v.uv[0] = (right != mirrored) ? 1.0f : 0.0f;
+                    v.uv[1] = tip ? 0.0f : 1.0f;
+                    v.layers[3] = (uint8_t)((s + cl.seed) & 3u);
+                    v.layers[2] = t.species == TREE_OAK ? 1 : (needles ? 0 : 4); // Dedicated lobed oak spray in the high-resolution packs.
+                    // The renderer uses these spare bytes to group near-card index ranges.
+                    v.blend[3] = (uint8_t)ownerTag;
+                    v.normal[3] = (int8_t)(ownerTag >> 8);
+                    verts.push_back(v);
+                }
+                idx.insert(idx.end(), {start, start + 1, start + 2, start, start + 2, start + 3});
+                if (stats) { ++stats->cards; if (t.species == TREE_OAK) ++stats->oakCards; }
+            }
+        }
+    }
+    for (uint8_t& voxel : occ) if (voxel == (1 | generatedLeaf)) voxel = 0;
+    if (std::none_of(occ.begin(), occ.end(), [](uint8_t v) { return v != 0; })) return;
+
     // ---- 2. sample grid, aligned to world multiples of kStep ----------------
-    const float gx0 = (float)x0 - kNodeMargin * kStep, gz0 = (float)z0 - kNodeMargin * kStep;
-    const float gy0 = std::floor(((float)ymin - 1.0f) / kStep) * kStep;
+    const int giBase = chunk.cx * kStepsPerChunk - kNodeMargin, gkBase = chunk.cz * kStepsPerChunk - kNodeMargin;
+    const int gjBase = (int)std::floor(((float)ymin - 1.0f) / kStep);
+    // Evaluate shared nodes from the same integer index on both sides of a seam.
+    auto gridX = [&](int i) { return (giBase + i) * kStep; };
+    auto gridY = [&](int j) { return (gjBase + j) * kStep; };
+    auto gridZ = [&](int k) { return (gkBase + k) * kStep; };
+    const float gx0 = gridX(0), gy0 = gridY(0), gz0 = gridZ(0);
     const int NX = kStepsPerChunk + 2 * kNodeMargin + 1, NZ = NX;
     const int NY = (int)std::ceil(((float)(ymax + 2) - gy0) / kStep) + 1;
     auto nodeIndex = [&](int i, int j, int k) { return ((size_t)j * NZ + k) * NX + i; };
@@ -127,13 +267,6 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
     std::vector<CanopyLook> looks;
 
     // Clump field from every tree that may reach this neighbourhood.
-    std::vector<TreeKey> keys;
-    for (auto& row : nb.c)
-        for (const Chunk* ch : row) {
-            if (!ch) continue;
-            for (const TreeKey& k : ch->treeKeys)
-                if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
-        }
     const float gx1 = gx0 + (NX - 1) * kStep, gy1 = gy0 + (NY - 1) * kStep, gz1 = gz0 + (NZ - 1) * kStep;
     for (const TreeKey& key : keys) {
         const TreeSkeleton& t = world.trees.get(key);
@@ -156,9 +289,9 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
             for (int j = j0; j <= j1; ++j)
                 for (int k = k0; k <= k1; ++k)
                     for (int i = i0; i <= i1; ++i) {
-                        float dx = (gx0 + i * kStep - cl.center.x) / cl.radii.x;
-                        float dy = (gy0 + j * kStep - cl.center.y) / cl.radii.y;
-                        float dz = (gz0 + k * kStep - cl.center.z) / cl.radii.z;
+                        float dx = (gridX(i) - cl.center.x) / cl.radii.x;
+                        float dy = (gridY(j) - cl.center.y) / cl.radii.y;
+                        float dz = (gridZ(k) - cl.center.z) / cl.radii.z;
                         float f = 1.0f - std::sqrt(dx * dx + dy * dy + dz * dz);
                         size_t n = nodeIndex(i, j, k);
                         if (f > clump[n] || owner[n] < 0) {
@@ -174,9 +307,9 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
     for (int j = 0; j < NY; ++j)
         for (int k = 0; k < NZ; ++k)
             for (int i = 0; i < NX; ++i) {
-                float px = gx0 + i * kStep - 0.5f - (float)vx0;
-                float py = gy0 + j * kStep - 0.5f - (float)vy0;
-                float pz = gz0 + k * kStep - 0.5f - (float)vz0;
+                float px = gridX(i) - 0.5f - (float)vx0;
+                float py = gridY(j) - 0.5f - (float)vy0;
+                float pz = gridZ(k) - 0.5f - (float)vz0;
                 int bx = (int)std::floor(px), by = (int)std::floor(py), bz = (int)std::floor(pz);
                 float fx = px - (float)bx, fy = py - (float)by, fz = pz - (float)bz;
                 float o = 0;
@@ -190,6 +323,19 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
                 D[n] = kOccWeight * (o - 0.5f) + kClumpWeight * clampf(clump[n], -0.5f, 0.5f);
             }
 
+    meshCanopyField(NX, NY, NZ, giBase, gjBase, gkBase, kStep, kNodeMargin,
+                    Vec3((float)x0, 0, (float)z0), D, clump, owner, looks, verts, idx, stats);
+}
+
+static void meshCanopyField(int NX, int NY, int NZ, int giBase, int gjBase, int gkBase,
+                            float step, int margin, Vec3 origin, const std::vector<float>& D,
+                            const std::vector<float>& clump, const std::vector<int16_t>& owner,
+                            const std::vector<CanopyLook>& looks,
+                            std::vector<Vertex>& verts, std::vector<uint32_t>& idx, CanopyMeshStats* stats) {
+    auto nodeIndex = [&](int i, int j, int k) { return ((size_t)j * NZ + k) * NX + i; };
+    auto gridX = [&](int i) { return (giBase + i) * step; };
+    auto gridY = [&](int j) { return (gjBase + j) * step; };
+    auto gridZ = [&](int k) { return (gkBase + k) * step; };
     // ---- 3. surface nets --------------------------------------------------
     auto dens = [&](int i, int j, int k) { return D[nodeIndex(i, j, k)]; };
     auto grad = [&](int i, int j, int k) {
@@ -199,7 +345,7 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
         return Vec3(dens(ib, j, k) - dens(ia, j, k), dens(i, jb, k) - dens(i, ja, k), dens(i, j, kb) - dens(i, j, ka));
     };
     const CanopyLook fallbackLook = looks.empty() ? CanopyLook{} : looks[0];
-    const Vec3 origin((float)x0, 0.0f, (float)z0);
+
     std::unordered_map<size_t, uint32_t> cellVertex;
     std::vector<int16_t> vertexLook; // per emitted canopy vertex (offset by firstVertex)
     const uint32_t firstVertex = (uint32_t)verts.size();
@@ -231,7 +377,7 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
                       (corner[c][2] ? local.z : 1 - local.z);
             g += grad(i + corner[c][0], j + corner[c][1], k + corner[c][2]) * w;
         }
-        Vec3 p(gx0 + ((float)i + local.x) * kStep, gy0 + ((float)j + local.y) * kStep, gz0 + ((float)k + local.z) * kStep);
+        Vec3 p = Vec3(gridX(i), gridY(j), gridZ(k)) + local * step;
         // The cell corner deepest inside a clump decides whose leaves these are.
         int16_t who = -1;
         float best = -1e9f;
@@ -243,7 +389,16 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
             }
         }
         uint32_t v = (uint32_t)verts.size();
-        verts.push_back(leafVert(p - origin, normalize(g * -1.0f), who >= 0 ? looks[who] : fallbackLook));
+        Vec3 normal = normalize(g * -1.0f);
+        CanopyLook look = who >= 0 ? looks[who] : fallbackLook;
+        // Colour whole sprays together. World coordinates keep the patches continuous
+        // across chunk edges, and upward-facing leaves catch a warmer sky tint.
+        float patch = perlin2(p.x * 0.44f + p.y * 0.19f, p.z * 0.44f - p.y * 0.23f, 173u);
+        float exposure = clampf(0.51f + 0.30f * normal.y + 0.42f * patch, 0.0f, 1.0f);
+        look.tint[0] = (uint8_t)std::lround(look.tint[0] * lerpf(0.66f, 1.10f, exposure));
+        look.tint[1] = (uint8_t)std::lround(look.tint[1] * lerpf(0.76f, 1.04f, exposure));
+        look.tint[2] = (uint8_t)std::lround(look.tint[2] * lerpf(0.91f, 1.00f, exposure));
+        verts.push_back(leafVert(p - origin, normal, look));
         vertexLook.push_back(who);
         cellVertex.emplace(key, v);
         if (stats) ++stats->vertices;
@@ -251,9 +406,9 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
     };
 
     // Grid edges whose start node lies inside this chunk's columns belong to it.
-    const int iOwn0 = kNodeMargin, iOwn1 = kNodeMargin + kStepsPerChunk; // [iOwn0, iOwn1)
+    const int iOwn0 = margin, iOwn1 = NX - margin - 1, kOwn1 = NZ - margin - 1; // [iOwn0, iOwn1)
     for (int j = 1; j < NY - 1; ++j)
-        for (int k = iOwn0; k < iOwn1; ++k)
+        for (int k = iOwn0; k < kOwn1; ++k)
             for (int i = iOwn0; i < iOwn1; ++i) {
                 float d0 = dens(i, j, k);
                 for (int axis = 0; axis < 3; ++axis) {
@@ -290,24 +445,23 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
     // Cells are owned by the chunk holding their min corner, so each cell's
     // card is made exactly once; the hash uses world grid indices so a
     // remesh, or the neighbour's view of the same cell, agrees.
-    const int giBase = chunk.cx * kStepsPerChunk - kNodeMargin, gkBase = chunk.cz * kStepsPerChunk - kNodeMargin;
-    const int gjBase = (int)std::lround(gy0 / kStep);
     std::vector<uint32_t> cardIdx;
     for (const auto& kv : cellVertex) {
         size_t key = kv.first;
         int i = (int)(key % NX), k = (int)((key / NX) % NZ), j = (int)(key / ((size_t)NX * NZ));
-        if (i < iOwn0 || i >= iOwn1 || k < iOwn0 || k >= iOwn1) continue;
+        if (i < iOwn0 || i >= iOwn1 || k < iOwn0 || k >= kOwn1) continue;
         int gi = giBase + i, gj = gjBase + j, gk = gkBase + k;
         if (cellRand(gi, gj, gk, 1u) >= kCardChance) continue;
         const uint32_t sv = kv.second;
         int16_t who = vertexLook[sv - firstVertex];
-        const CanopyLook& look = who >= 0 ? looks[who] : fallbackLook;
+        CanopyLook look = who >= 0 ? looks[who] : fallbackLook;
         const Vertex& src = verts[sv];
+        std::copy_n(src.blend, 3, look.tint);
         Vec3 p(src.pos[0], src.pos[1], src.pos[2]);
         Vec3 n = normalize(Vec3(src.normal[0], src.normal[1], src.normal[2]));
         bool needles = look.cardLayer == TREE_TEX_CARDS_NEEDLE;
 
-        float size = (needles ? 0.55f : 0.38f) + 0.22f * cellRand(gi, gj, gk, 2u); // one leaf / sprig
+        float size = (needles ? 0.88f : 0.76f) + 0.34f * cellRand(gi, gj, gk, 2u);
         Vec3 up, across;
         if (needles) {
             // Sprays droop outward and lie nearly flat, like branch tips.
@@ -351,4 +505,43 @@ void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<
         if (stats) ++stats->cards;
     }
     idx.insert(idx.end(), cardIdx.begin(), cardIdx.end());
+}
+
+void buildLeafClumpMesh(bool spruce, unsigned variant, std::vector<Vertex>& verts, std::vector<uint32_t>& idx) {
+    const int cards = spruce ? 24 : 96;
+    const uint32_t seed = 7351u + variant * 1013u;
+    float phase = cellRand(0, 0, 0, seed) * 6.2831853f;
+    // Interleave latitude bands: the sparse prefix keeps cards at every height.
+    for (int i = 0; i < cards; ++i) {
+        int s = (i % (cards / 3)) * 3 + i / (cards / 3);
+        float y = 1 - 2 * (s + 0.5f) / cards;
+        float angle = phase + s * 2.3999632f + .3f * cellRand(s, 1, 0, seed);
+        float ring = std::sqrt(1 - y*y);
+        Vec3 radial(ring * std::cos(angle), y, ring * std::sin(angle));
+        float depth = .53f + .42f * cellRand(s, 2, 0, seed);
+        Vec3 center = radial * depth;
+        Vec3 blade = spruce ? normalize(Vec3(1 + .55f*radial.x, -.35f, radial.z)) :
+                              normalize(Vec3(radial.x, -.95f, radial.z));
+        Vec3 face = spruce ? Vec3(0,1,0) : radial + Vec3(.15f,.22f,.13f);
+        Vec3 side = normalize(cross(blade, face));
+        float size = (spruce ? .98f : .79f) * (.86f + .28f*cellRand(s, 3, 0, seed));
+        CanopyLook look;
+        look.layer = spruce ? TREE_TEX_CARDS_NEEDLE : TREE_TEX_CARDS_BROADLEAF;
+        float exposure = clampf(.1f + .18f*y + .82f*depth, 0, 1);
+        look.tint[0] = encodeTreeTint(lerpf(.77f, 1.26f, exposure));
+        look.tint[1] = encodeTreeTint(lerpf(.79f, 1.14f, exposure));
+        look.tint[2] = encodeTreeTint(lerpf(.85f, 1.00f, exposure));
+        uint32_t base = (uint32_t)verts.size();
+        for (int k = 0; k < 4; ++k) {
+            bool right = k == 1 || k == 2, tip = k >= 2;
+            Vec3 p = center + (side*(right ? .5f : -.5f) + blade*(tip ? .5f : -.5f))*size;
+            Vertex v = leafVert(p, normalize(p), look);
+            v.uv[0] = right ? 1.f : 0.f;
+            v.uv[1] = tip ? 0.f : 1.f;
+            v.layers[2] = spruce ? 0 : 1;
+            v.layers[3] = (s + variant) % TREE_CARD_VARIANTS;
+            verts.push_back(v);
+        }
+        idx.insert(idx.end(), {base,base+1,base+2,base,base+2,base+3});
+    }
 }

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -18,11 +19,15 @@
 #include "sdf_editor.h"
 #include "sdf_palette.h"
 #include "trees/tree_lab.h"
+#include "trees/tree_mesher.h"
+#include "trees/clump_batch_cache.h"
 #include "sdf_scenes.h"
 #include "sprites.h"
 #include "textures.h"
 #include "world.h"
 #include "terrain_gpu.h"
+#include "terrain_mesh.h"
+#include "memory_usage.h"
 
 namespace {
 
@@ -42,7 +47,12 @@ struct App {
     double lastMouseX = 0, lastMouseY = 0;
 
     int renderRadius = 8;
+    float fogDistance = 1.0f;
     bool baseline = false, benchmark = false;
+    bool profileTrees = false, drawLeafCards = true;
+    ClumpBatches clumpBatches;
+    ClumpBatchCache clumpCache;
+    unsigned remeshes = 0;
     int smokeFrames = 0;
     bool streamSmoke = false;
     int lastSmokeStep = -1;
@@ -57,6 +67,8 @@ struct App {
 
     bool computeChunkMetrics = false;
     float smoothedFps = 60.0f;
+    MemoryUsage memoryUsage;
+    double nextMemorySample = 0;
 
     std::vector<std::pair<int, int>> offsets;
     std::vector<Vertex> scratchVerts;
@@ -89,10 +101,32 @@ bool keyPressedOnce(App& app, int key) {
     return down && !was;
 }
 
+void createClumpMeshes(App& app) {
+    for (unsigned i = 0; i < app.clumpBatches.size(); i += 2) {
+        auto& full = app.clumpBatches[i];
+        std::vector<Vertex> vertices;
+        std::vector<uint32_t> indices;
+        buildLeafClumpMesh(i >= 10, (i / 2) % 5, vertices, indices);
+        full.mesh = app.renderer.createMesh(vertices, indices);
+        full.indexCount = full.mesh->cutoutIndexCount;
+        auto& sparse = app.clumpBatches[i + 1];
+        sparse.mesh = full.mesh;
+        sparse.indexCount = full.indexCount / 3;
+    }
+}
+
 void remeshChunk(App& app, Chunk& c) {
-    app.editor.land.mesh(c, app.scratchVerts, app.scratchIndices, app.computeChunkMetrics);
+    ++app.remeshes;
+    if(app.gpuTerrain && !app.editor.land.isSDFChunk(c.cx,c.cz)) {
+        app.editor.land.prepareTerrainChunk(c);
+        TerrainMesh::meshGeneratedTrees(app.world,c,app.scratchVerts,app.scratchIndices);
+    } else {
+        app.editor.land.mesh(c, app.scratchVerts, app.scratchIndices, app.computeChunkMetrics);
+    }
+    app.clumpCache.remove(c.mesh);
     app.renderer.destroyMesh(c.mesh);
     c.mesh = app.renderer.createMesh(app.scratchVerts, app.scratchIndices);
+    app.clumpCache.add(c, app.world.trees);
     c.dirty = c.urgent = false;
 }
 
@@ -162,6 +196,7 @@ bool streamCpuChunks(App& app) {
             ++it;
             continue;
         }
+        app.clumpCache.remove(c.mesh);
         app.renderer.destroyMesh(c.mesh);
         it = app.world.chunks.erase(it);
     }
@@ -187,6 +222,7 @@ bool streamChunks(App& app) {
     for(auto it=app.world.chunks.begin();it!=app.world.chunks.end();) {
         auto& c=*it->second;
         if(needed.count({c.cx,c.cz})){++it;continue;}
+        app.clumpCache.remove(c.mesh);
         app.renderer.destroyMesh(c.mesh);it=app.world.chunks.erase(it);
     }
     app.terrainGpu->retain(app.renderer,targets);
@@ -218,7 +254,8 @@ bool streamChunks(App& app) {
             if(c.dirty||!c.mesh)remeshChunk(app,c);
             c.terrainResident=false;
         }else {
-            app.renderer.destroyMesh(c.mesh);c.mesh=nullptr;c.terrainResident=true;
+            if(c.dirty||!c.terrainResident)remeshChunk(app,c);
+            c.terrainResident=true;
         }
         c.dirty=c.urgent=false;
     }
@@ -237,6 +274,9 @@ bool streamChunks(App& app) {
 
 void releaseWorld(App& app) {
     if(app.terrainGpu)app.terrainGpu->clear(app.renderer);
+    for (size_t i = 0; i < app.clumpBatches.size(); i += 2) app.renderer.destroyMesh(app.clumpBatches[i].mesh);
+    app.clumpBatches = {};
+    app.clumpCache = {};
     for (auto& kv : app.world.chunks)
         app.renderer.destroyMesh(kv.second->mesh);
     app.world.chunks.clear();
@@ -284,9 +324,9 @@ void printControls() {
               "  Tab: Build / Paint / Mine | WASD fly, Space/Shift vertical, Ctrl fast\n"
               "  Build: Left select SDF or cutter opening; drag handles to resize; Alt+drag to slide (+X up, +Z depth)\n"
               "  Right place SDF | Q cycle shape/topper | C cycle CSG op (Add/Cut/Smooth) | G snap grid\n"
-              "  R / Shift+R rotate | Ins duplicate | Del remove | 1-8/wheel material | Ctrl+Z/Y undo/redo\n"
-              "  I / ` / F1 SDF Inspector & GPU Engine | O / F6 Watchtower & Bridge | Ctrl+S / F5 save | Ctrl+L / F9 load\n"
-              "  F wireframe | T materials | V VSync | F2 Tree lab (P places preview at crosshair)");
+              "  R / Shift+R rotate | Ins duplicate | Del remove | Alt+1-8/wheel material | Ctrl+Z/Y undo/redo\n"
+              "  I / ` / 1 SDF Inspector & GPU Engine | O / 6 Watchtower & Bridge | Ctrl+S / 5 save | Ctrl+L / 9 load\n"
+              "  F wireframe | T materials | V VSync | 2 Tree lab (P places preview at crosshair)");
 }
 
 } // namespace
@@ -314,13 +354,24 @@ int main(int argc, char** argv) {
         } else if (arg == "--pitch" && i + 1 < argc) {
             app.pitch = std::stof(argv[++i]) * 0.01745329f;
         } else if (arg == "--radius" && i + 1 < argc) {
-            app.renderRadius = std::clamp(std::atoi(argv[++i]), 2, 20);
+            app.renderRadius = std::clamp(std::atoi(argv[++i]), 2, 40);
+        } else if (arg == "--fog-distance" && i + 1 < argc) {
+            const float distance = std::strtof(argv[++i], nullptr);
+            app.fogDistance = std::isfinite(distance) ? std::clamp(distance, 0.5f, 4.0f) : 1.0f;
         } else if (arg == "--world" && i + 1 < argc) {
             app.editor.file = argv[++i];
             customFile = true;
         } else if (arg == "--benchmark") {
             app.benchmark = true;
             app.smokeFrames = 36;
+        } else if (arg == "--tree-lod" && i + 1 < argc && std::string(argv[i+1]) == "clumps") {
+            // Existing prototype-layout saves must regenerate the same tree voxels.
+            ++i;
+            app.world.trees.useCanopyPrototypes = true;
+        } else if (arg == "--profile-trees") {
+            app.profileTrees = true;
+        } else if (arg == "--no-leaf-cards") {
+            app.drawLeafCards = false;
         } else if (arg == "--baseline") {
             app.baseline = true;
         } else if (arg == "--legacy-trees") {
@@ -339,7 +390,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--materials" && i + 1 < argc) {
             app.materialMode = MaterialMode(std::clamp(std::atoi(argv[++i]), 0, (int)MaterialMode::Count - 1));
         } else {
-            std::puts("Options: --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames --treelab --legacy-trees --screenshot file.png --materials 0-4");
+            std::puts("Options: --tree-lod clumps --profile-trees --no-leaf-cards --fog-distance 0.5-4 --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames --treelab --legacy-trees --screenshot file.png --materials 0-4");
             return 1;
         }
     }
@@ -385,6 +436,7 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     if(app.smokeFrames)glfwWindowHint(GLFW_VISIBLE,GLFW_FALSE);
     if (app.smokeFrames) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    if (app.profileTrees) app.renderer.setVsync(false);
     app.window = glfwCreateWindow(1280, 720, "MineCraftSDF", nullptr, nullptr);
     if (!app.window) {
         std::fprintf(stderr, "Failed to create window\n");
@@ -421,16 +473,23 @@ int main(int argc, char** argv) {
         buildOffsets(app);
         setMouseCapture(app, !app.smokeFrames && !app.treeLab.open);
         printControls();
-
+        createClumpMeshes(app);
         double lastTime = glfwGetTime(), titleTime = 0;
         int frames = 0, measured = 0;
         double measuredSeconds = 0;
         bool inspectorOpen = false, warmed = false;
+        std::array<std::vector<double>, 11> profileSamples;
+        uint64_t settledRebuilds = 0, settledUploads = 0;
+        double previousProfileStart = 0;
         std::vector<double> editTimes;
         std::vector<DrawItem> items;
         std::vector<LineVertex> worldLines, hudLines;
 
         while (!glfwWindowShouldClose(app.window)) {
+            const auto profileTime = [&] { return app.profileTrees ? glfwGetTime() : 0.0; };
+            double frameStart = profileTime();
+            double frameWallMs = (frameStart - previousProfileStart) * 1000;
+            previousProfileStart = frameStart;
             glfwPollEvents();
             ImGui_ImplVulkan_NewFrame();
             ImGui_ImplGlfw_NewFrame();
@@ -453,7 +512,13 @@ int main(int argc, char** argv) {
 
             auto key = [&](int k) { return glfwGetKey(app.window, k) == GLFW_PRESS; };
             bool imguiWantsKeyboard = ImGui::GetCurrentContext() && ImGui::GetIO().WantTextInput;
-            if ((keyPressedOnce(app, GLFW_KEY_F6) || (!imguiWantsKeyboard && keyPressedOnce(app, GLFW_KEY_O))) && !app.editor.dragging) {
+            const bool materialModifier = key(GLFW_KEY_LEFT_ALT) || key(GLFW_KEY_RIGHT_ALT);
+            std::array<bool, 10> digits{}, shortcut{};
+            for (int i = 1; i <= 9; ++i) {
+                digits[i] = keyPressedOnce(app, GLFW_KEY_0 + i) && !imguiWantsKeyboard;
+                shortcut[i] = digits[i] && !materialModifier;
+            }
+            if (((shortcut[6] || keyPressedOnce(app, GLFW_KEY_F6)) || (!imguiWantsKeyboard && keyPressedOnce(app, GLFW_KEY_O))) && !app.editor.dragging) {
                 static bool atTower = false;
                 atTower = !atTower;
                 lookFrom(app, atTower ? watchtowerView() : hillsideView(floorHeight));
@@ -485,14 +550,14 @@ int main(int argc, char** argv) {
                     setMouseCapture(app, false);
                 }
             }
-            bool toggleInspector = keyPressedOnce(app, GLFW_KEY_F1) ||
+            bool toggleInspector = (shortcut[1] || keyPressedOnce(app, GLFW_KEY_F1)) ||
                                    (!imguiWantsKeyboard && (keyPressedOnce(app, GLFW_KEY_I) || keyPressedOnce(app, GLFW_KEY_GRAVE_ACCENT)));
             if (toggleInspector) {
                 e.endDrag(true);
                 inspectorOpen = !inspectorOpen;
                 setMouseCapture(app, !inspectorOpen);
             }
-            if (keyPressedOnce(app, GLFW_KEY_F2) && !e.dragging) {
+            if ((shortcut[2] || keyPressedOnce(app, GLFW_KEY_F2)) && !e.dragging) {
                 app.treeLab.open = !app.treeLab.open;
                 setMouseCapture(app, !app.treeLab.open);
             }
@@ -500,9 +565,9 @@ int main(int argc, char** argv) {
                 if (keyPressedOnce(app, GLFW_KEY_F)) app.wireframe = !app.wireframe;
                 if (keyPressedOnce(app, GLFW_KEY_T)) app.materialMode = MaterialMode(((int)app.materialMode + 1) % (int)MaterialMode::Count);
                 if (keyPressedOnce(app, GLFW_KEY_V)) app.renderer.setVsync(!app.renderer.vsyncEnabled());
-                if (keyPressedOnce(app, GLFW_KEY_F5) || (key(GLFW_KEY_LEFT_CONTROL) && keyPressedOnce(app, GLFW_KEY_S)))
+                if ((shortcut[5] || keyPressedOnce(app, GLFW_KEY_F5)) || (key(GLFW_KEY_LEFT_CONTROL) && keyPressedOnce(app, GLFW_KEY_S)))
                     e.notice = saveSDFState(e.land.state, e.file) ? "Saved world.sdf" : "Save failed";
-                if (keyPressedOnce(app, GLFW_KEY_F9) || (key(GLFW_KEY_LEFT_CONTROL) && keyPressedOnce(app, GLFW_KEY_L)))
+                if ((shortcut[9] || keyPressedOnce(app, GLFW_KEY_F9)) || (key(GLFW_KEY_LEFT_CONTROL) && keyPressedOnce(app, GLFW_KEY_L)))
                     e.notice = e.restore() ? "Loaded world.sdf" : "Load failed";
             }
 
@@ -530,7 +595,7 @@ int main(int argc, char** argv) {
                 if (keyPressedOnce(app, GLFW_KEY_Z) && key(GLFW_KEY_LEFT_CONTROL)) e.undo(false);
                 if (keyPressedOnce(app, GLFW_KEY_Y) && key(GLFW_KEY_LEFT_CONTROL)) e.undo(true);
                 for (int i = 0; i < 8; ++i)
-                    if (keyPressedOnce(app, GLFW_KEY_1 + i))
+                    if (materialModifier && digits[1 + i])
                         e.material = (uint8_t)(DIRT + i);
                 if (app.scroll != 0) {
                     int n = PLACEABLE_END - DIRT;
@@ -597,37 +662,53 @@ int main(int argc, char** argv) {
                 e.land.updatePrimitive(moved);
             }
 
+            auto oldRevision = app.clumpCache.revision;
+            auto oldUploads = app.renderer.clumpUploads;
+            double streamStart = profileTime();
             bool loaded = streamChunks(app);
+            double visibilityStart = profileTime();
             warmed |= loaded;
-
             FrameParams fp;
             float range = (float)(app.renderRadius * CHUNK_SIZE);
             Mat4 proj = perspective(70.0f * 0.01745329f, app.renderer.aspect(), 0.1f, range * 1.6f + 220.0f);
             fp.viewProj = proj * lookDir(app.camPos, fwd, Vec3(0, 1, 0));
             fp.camPos = app.camPos;
-            fp.sunDir = normalize(Vec3(0.45f, 0.80f, 0.32f));
+            fp.sunDir = worldSunDirection();
             fp.skyColor = Vec3(0.36f, 0.58f, 0.88f);
-            fp.fogStart = range * 0.70f;
-            fp.fogEnd = range * 0.97f;
+            fp.fogStart = range * 0.70f * app.fogDistance;
+            fp.fogEnd = range * 0.97f * app.fogDistance;
+            fp.drawLeafCards = app.drawLeafCards;
+            fp.timeFoliage = app.profileTrees;
             fp.wireframe = app.wireframe;
             fp.materialMode = app.materialMode;
 
+            bool showClumps = app.drawLeafCards && !app.wireframe;
+            if (showClumps) fp.clumps = &app.clumpBatches;
             items.clear();
             Frustum frustum = makeFrustum(fp.viewProj);
+            const int cameraChunkX = floorToInt(app.camPos.x) >> 4;
+            const int cameraChunkZ = floorToInt(app.camPos.z) >> 4;
             for (auto& kv : app.world.chunks) {
                 Chunk& c = *kv.second;
                 if (!c.mesh) continue;
+                const int dx = c.cx - cameraChunkX, dz = c.cz - cameraChunkZ;
+                if (dx * dx + dz * dz > app.renderRadius * app.renderRadius) continue;
                 Vec3 mn((float)(c.cx * CHUNK_SIZE), 0, (float)(c.cz * CHUNK_SIZE));
                 Vec3 mx2 = mn + Vec3((float)CHUNK_SIZE, (float)CHUNK_HEIGHT, (float)CHUNK_SIZE);
-                if (boxVisible(frustum, mn, mx2))
+                if (boxVisible(frustum, mn, mx2)) {
                     items.push_back({c.mesh, mn});
+                }
             }
             if(app.terrainGpu)for(auto tile:app.terrainGpu->tiles()) {
                 if(!tile.mesh)continue;
                 Vec3 mn{float(tile.x*64),0,float(tile.z*64)};
                 if(boxVisible(frustum,mn,mn+Vec3(64,float(CHUNK_HEIGHT),64)))items.push_back({tile.mesh,mn});
             }
+            const auto& drawItems = showClumps ? app.clumpCache.update(app.camPos, e.land, items,
+                                                   app.clumpBatches) : items;
+            fp.clumpRevision = app.clumpCache.revision;
 
+            double overlayStart = profileTime();
             worldLines.clear();
             hudLines.clear();
             e.buildOverlayLines(hit, app.camPos, fwd, hover, worldLines);
@@ -643,8 +724,20 @@ int main(int argc, char** argv) {
             if (app.mouseCaptured) inspectorOpen = false;
             app.computeChunkMetrics = inspectorOpen;
             if (dt > 1e-5f) app.smoothedFps = lerpf(app.smoothedFps, 1.0f / dt, 0.08f);
-            PaletteContext pCtx{app.renderer.deviceName(), app.smoothedFps, &app.materialMode, &app.wireframe};
+            if (now >= app.nextMemorySample) {
+                app.memoryUsage = processMemoryUsage();
+                app.nextMemorySample = now + 0.5;
+            }
+            const int previousRadius = app.renderRadius;
+            PaletteContext pCtx{app.renderer.deviceName(), app.smoothedFps, &app.materialMode, &app.wireframe, &app.fogDistance};
+            pCtx.generationDistance = &app.renderRadius;
+            pCtx.memoryUsage = app.memoryUsage;
+            pCtx.loadedChunks = (int)app.world.chunks.size();
             PaletteAction pAct = drawSDFPalette(e, inspectorOpen, app.mouseCaptured || app.smokeFrames, hover, pCtx);
+            if (app.renderRadius != previousRadius) {
+                buildOffsets(app);
+                warmed = false;
+            }
             if (pAct == PaletteAction::GoWorkshop) lookFrom(app, hillsideView(floorHeight));
             if (pAct == PaletteAction::GoWatchtower) lookFrom(app, watchtowerView());
             if (pAct == PaletteAction::RebuildWithMetrics) {
@@ -657,7 +750,19 @@ int main(int argc, char** argv) {
             }
             app.treeLab.drawUI();
             ImGui::Render();
-            app.renderer.drawFrame(fp, items, worldLines, hudLines);
+            double drawStart = profileTime();
+            app.renderer.drawFrame(fp, drawItems, worldLines, hudLines);
+            if (app.profileTrees && loaded && measured >= 24 && measured < app.smokeFrames) {
+                settledRebuilds += app.clumpCache.revision - oldRevision;
+                settledUploads += app.renderer.clumpUploads - oldUploads;
+                const auto& r = app.renderer.frameCpu;
+                const double stages[] = {frameWallMs, (streamStart - frameStart)*1000,
+                    (visibilityStart - streamStart)*1000, (overlayStart - visibilityStart)*1000,
+                    (drawStart - overlayStart)*1000, r.waitMs, r.recordMs, r.submitMs, r.presentMs,
+                    app.renderer.sceneMs, app.renderer.cardMs};
+                auto& samples = profileSamples;
+                for (size_t s = 0; s < samples.size(); ++s) samples[s].push_back(stages[s]);
+            }
 
             if (editStart) {
                 app.renderer.waitIdle();
@@ -685,6 +790,52 @@ int main(int argc, char** argv) {
                     std::printf("MineCraftSDF smoke: %d steady frames, %.2f ms/frame, %d SDF chunks active (last CUDA build %.2f ms, %d tris).\n",
                                 measured - 1, 1000.0 * measuredSeconds / (measured - 1),
                                 e.land.totalSDFChunks(), e.land.lastSdfBuildMs(), e.land.lastSdfTris());
+                    if (app.profileTrees) {
+                        std::printf("Sampled steady frames: %llu clump repacks, %llu instance uploads.\n",
+                                    (unsigned long long)settledRebuilds, (unsigned long long)settledUploads);
+                        size_t cards = 0;
+                        for (const auto& item : drawItems) {
+                            if (!item.selectCards) cards += item.mesh->cutoutIndexCount / 3;
+                            else for (const auto& r : item.visibleCards) cards += r.count / 3;
+                        }
+                        if (showClumps) {
+                            size_t nearCount = 0, farCount = 0, instanceTris = 0;
+                            for (size_t i = 0; i < app.clumpBatches.size(); ++i) {
+                                const auto& batch = app.clumpBatches[i];
+                                for (auto range : batch.visible) {
+                                    (i % 2 ? farCount : nearCount) += range.count;
+                                    instanceTris += size_t(range.count) * batch.indexCount / 3;
+                                }
+                            }
+                            cards += instanceTris;
+                            std::printf("Instanced %zu trees, %zu full and %zu sparse clumps (%zu tris).\n",
+                                        app.clumpCache.visibleTrees, nearCount, farCount, instanceTris);
+                        }
+                        std::printf("Card tris %zu, chunk builds %u.\n", app.drawLeafCards ? cards : 0, app.remeshes);
+                    }
+                    if (!profileSamples[0].empty()) {
+                        auto& times = profileSamples;
+                        std::printf("Profile (%zu frames)\n", times[0].size());
+                        const char* names[] = {"frame", "input/editor", "stream scan", "visibility/LOD", "overlay/UI",
+                                               "fence/acquire/retire", "command recording", "queue submit", "present",
+                                               "GPU scene", "GPU leaf cards"};
+                        for (size_t s = 0; s < times.size(); ++s) {
+                            auto& samples = times[s];
+                            std::sort(samples.begin(), samples.end());
+                            std::printf("  %-20s median %.3f ms  p95 %.3f ms\n", names[s],
+                                        samples[samples.size()/2], samples[(samples.size()-1)*95/100]);
+                        }
+                    }
+                    if (app.profileTrees) {
+                        size_t drawCalls = 0;
+                        for (const auto& item : drawItems) {
+                            drawCalls += item.mesh->indexCount != 0;
+                            if (app.drawLeafCards && item.mesh->cutoutIndexCount)
+                                drawCalls += item.selectCards ? item.visibleCards.size() : 1;
+                        }
+                        if (showClumps) for (const auto& batch : app.clumpBatches) drawCalls += batch.visible.size();
+                        std::printf("Terrain and foliage draws: %zu\n", drawCalls);
+                    }
                     if (!editTimes.empty()) {
                         std::sort(editTimes.begin(), editTimes.end());
                         std::printf("Live cross-chunk SDF cutter edit through Vulkan GPU frame: median %.2f ms, p95 %.2f ms.\n",

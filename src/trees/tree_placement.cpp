@@ -38,74 +38,101 @@ struct Candidate {
     uint8_t age = AGE_ADULT;
 };
 
-// Species for a spot: the best-suited species dominate (suitability squared),
-// so forests read as oak woods, birch groves or maple stands rather than an
-// even mix. -1 if nothing wants to grow there.
-int pickSpecies(const TreeBiome& b, float pick01) {
+// Each species grows in its own stands: a low-frequency patch map per
+// species, multiplied by its climate suitability. Stands overlap freely.
+float standField(int species, float x, float z) {
+    float n = fbm2(x * 0.0075f + 37.1f * (float)species, z * 0.0075f - 19.3f * (float)species, 2, 700u + 13u * (uint32_t)species);
+    return smoothstepf(-0.15f, 0.35f, n);
+}
+
+// Where a candidate stands: which species, and how deep inside a forest stand
+// (0 = open plain or the very edge, 1 = the heart of a stand).
+struct Stand {
+    int species = -1;
+    float depth = 0;
+};
+
+Stand standAt(int x, int z, int groundY, float pick01) {
+    TreeBiome b = sampleTreeBiome(x, z, groundY);
     float scores[TREE_SPECIES_COUNT] = {};
-    float total = 0, raw = 0;
+    float total = 0, best = 0, climateTotal = 0;
+    float climate[TREE_SPECIES_COUNT] = {};
     for (int s = 0; s < TREE_SPECIES_COUNT; ++s) {
         if (treeSpecies(s).form == TreeForm::Bush) continue;
-        float v = treeSuitability(s, b);
-        raw += v;
-        scores[s] = v * v;
+        climate[s] = treeSuitability(s, b);
+        climateTotal += climate[s];
+        float v = climate[s] * standField(s, (float)x, (float)z);
+        best = std::max(best, v);
+        scores[s] = v * v; // the strongest stand dominates
         total += scores[s];
     }
-    if (raw < 0.02f) return -1;
+    Stand st;
+    if (climateTotal < 0.02f) return st; // nothing wants to grow here
+    if (total < 1e-6f) {
+        // Outside every stand: a lone tree takes the best climate fit.
+        for (int s = 0; s < TREE_SPECIES_COUNT; ++s) scores[s] = climate[s] * climate[s];
+        total = 0;
+        for (float v : scores) total += v;
+    }
     float pick = pick01 * total;
-    int chosen = -1;
     for (int s = 0; s < TREE_SPECIES_COUNT; ++s) {
         if (scores[s] <= 0) continue;
-        chosen = s;
+        st.species = s;
         if (pick < scores[s]) break;
         pick -= scores[s];
     }
-    return chosen;
+    st.depth = b.forest * smoothstepf(0.03f, 0.45f, best);
+    return st;
 }
+
+// Chance a 7-block cell keeps its main-layer candidate: rare lone trees on the
+// plains, rising to (nearly) every cell in a stand's heart.
+float mainChance(float depth) { return depth < 0.04f ? 0.012f : 0.12f + 0.88f * smoothstepf(0.04f, 0.6f, depth); }
 
 // The tree cell (gx, gz) offers at most one candidate, before spacing.
 bool treeCandidate(int gx, int gz, bool allowRaise, Candidate& c) {
     uint32_t h = hash2i(gx, gz, 977);
     c.x = gx * TREE_CELL + 1 + (int)(h % 5);
     c.z = gz * TREE_CELL + 1 + (int)((h >> 8) % 5);
+    float roll = (float)((h >> 16) & 0xFF) / 255.0f;
     float forest = forestDensity((float)c.x, (float)c.z);
-    if ((float)((h >> 16) & 0xFF) / 255.0f > (0.03f + 0.38f * forest) * TREE_DENSITY_SCALE)
-        return false;
+    if (roll > mainChance(forest)) return false; // cheap early out: depth <= forest
     int top = grassTopY(c.x, c.z, allowRaise);
-    if (top < 0)
-        return false;
+    if (top < 0) return false;
     c.groundY = top + 1;
-
-    TreeBiome b = sampleTreeBiome(c.x, c.z, c.groundY);
-    int chosen = pickSpecies(b, hash01(gx, gz, 1601));
-    if (chosen < 0) return false;
-    c.species = (uint8_t)chosen;
+    Stand st = standAt(c.x, c.z, c.groundY, hash01(gx, gz, 1601));
+    if (st.species < 0 || roll > mainChance(st.depth)) return false;
+    c.species = (uint8_t)st.species;
     c.seed = hash2i(gx, gz, 1777);
     c.priority = hash01(gx, gz, 1789);
-    // Main layer: mostly adults, some young trees, a few large ones.
+    // Edges are young, hearts are old: large trees only well inside a stand.
     float a = hash01(gx, gz, 1801);
-    float large = treeSpecies(chosen).largeChance;
-    c.age = a < large ? AGE_LARGE : (a < large + 0.28f ? AGE_YOUNG : AGE_ADULT);
-    c.spacing = treeSpacing(c.species, c.age);
+    float d = st.depth;
+    float large = treeSpecies(st.species).largeChance * 3.0f * smoothstepf(0.45f, 0.95f, d);
+    float young = 0.08f + 0.62f * (1.0f - smoothstepf(0.1f, 0.6f, d));
+    c.age = a < large ? AGE_LARGE : (a < large + young ? AGE_YOUNG : AGE_ADULT);
+    c.spacing = treeSpacing(c.species, c.age) * lerpf(1.05f, 0.85f, d); // denser deeper in
     return true;
 }
 
-// The understory cell (ux, uz) offers at most one sapling / young tree.
+// The understory cell (ux, uz) offers at most one sapling / young tree; only
+// inside stands, most of all toward their edges where they spread.
 bool underCandidate(int ux, int uz, bool allowRaise, Candidate& c) {
     uint32_t h = hash2i(ux, uz, 2011);
     c.x = ux * UNDER_CELL + (int)(h % UNDER_CELL);
     c.z = uz * UNDER_CELL + (int)((h >> 8) % UNDER_CELL);
-    float forest = forestDensity((float)c.x, (float)c.z);
-    if ((float)((h >> 16) & 0xFF) / 255.0f > 0.02f + 0.30f * forest) return false;
+    float roll = (float)((h >> 16) & 0xFF) / 255.0f;
+    auto chance = [](float d) { return d < 0.04f ? 0.0f : 0.06f + 0.28f * std::sin(3.14159f * std::min(1.0f, d * 1.4f)) + 0.08f * d; };
+    if (roll > chance(forestDensity((float)c.x, (float)c.z)) + 0.1f) return false;
     int top = grassTopY(c.x, c.z, allowRaise);
     if (top < 0) return false;
     c.groundY = top + 1;
-    int chosen = pickSpecies(sampleTreeBiome(c.x, c.z, c.groundY), hash01(ux, uz, 2017));
-    if (chosen < 0) return false;
-    c.species = (uint8_t)chosen;
+    Stand st = standAt(c.x, c.z, c.groundY, hash01(ux, uz, 2017));
+    if (st.species < 0 || roll > chance(st.depth)) return false;
+    c.species = (uint8_t)st.species;
     c.seed = hash2i(ux, uz, 2027);
     c.priority = hash01(ux, uz, 2029);
-    c.age = hash01(ux, uz, 2039) < 0.55f ? AGE_SAPLING : AGE_YOUNG;
+    c.age = hash01(ux, uz, 2039) < 0.35f + 0.35f * (1.0f - st.depth) ? AGE_SAPLING : AGE_YOUNG;
     c.spacing = treeSpacing(c.species, c.age);
     return true;
 }
@@ -230,9 +257,10 @@ void placeTrees(int x0, int z0, int x1, int z1, bool allowRaise, TreeCache& cach
             int x = bx * BUSH_CELL + (int)(h % BUSH_CELL);
             int z = bz * BUSH_CELL + (int)((h >> 8) % BUSH_CELL);
             if (x < x0 || x >= x1 || z < z0 || z >= z1) continue;
+            // Bushes gather along forest edges and dot the plains.
             float forest = forestDensity((float)x, (float)z);
-            float edge = (forest - 0.3f) / 0.15f;
-            float chance = 0.01f + 0.16f * std::exp(-edge * edge);
+            float edge = (forest - 0.15f) / 0.15f;
+            float chance = 0.02f + 0.16f * std::exp(-edge * edge);
             if ((float)((h >> 16) & 0xFF) / 255.0f > chance) continue;
             int top = grassTopY(x, z, allowRaise);
             if (top < 0) continue;

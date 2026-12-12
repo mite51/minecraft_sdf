@@ -113,8 +113,44 @@ struct BarkWriter {
     float wraps = 1.0f;          // bark texture repeats around the circumference
     float uOffset = 0, vOffset = 0;
     float capU = 0, capV = 0;    // whole-number offset: varies procedural end grain
+    const TreeSkeleton* tree = nullptr;
+    const TreeSegment* socket = nullptr;
+    float blendWidth = 0;
 
     Vec3 point(const Ring& r, float c, float s) const { return r.c + r.u * (r.r * c) - r.v * (r.r * s) - origin; }
+
+    Vertex sideVertex(const Ring& ring, float c, float s, Vec3 normal, float u) const {
+        Vec3 p = point(ring, c, s);
+        if (socket && ring.arc < 8.0f * blendWidth) {
+            // Sample the parent as a union of tapered capsules. Ease the emerging
+            // limb onto that surface in a narrow collar, fading inside the wood.
+            float distance = 1e9f;
+            Vec3 parentNormal;
+            for (uint32_t j = 1; j < socket->nodeCount; ++j) {
+                const TreeNode& a = tree->node(*socket, j - 1);
+                const TreeNode& b = tree->node(*socket, j);
+                Vec3 span = b.p - a.p, offset = p + origin - a.p;
+                float len2 = std::max(dot(span, span), 1e-8f);
+                float t = clampf(dot(offset, span) / len2, 0, 1);
+                Vec3 radial = offset - span * t;
+                float d = length(radial) - lerpf(a.r, b.r, t);
+                if (d < distance) {
+                    distance = d;
+                    parentNormal = normalize(normalize(radial) + span * ((a.r - b.r) / len2));
+                }
+            }
+            float k = blendWidth;
+            float fade = smoothstepf(-2*k, -k, distance) * (1 - smoothstepf(5*k, 8*k, ring.arc));
+            // Polynomial smooth maximum of the parent surface (zero) and the
+            // tube's signed height above it. Bury the inner lip just under bark.
+            float h = std::max(0.0f, 1.0f - std::fabs(distance) / k);
+            float height = std::max(0.0f, distance) + 0.25f*k*h*h;
+            float weight = fade * clampf(0.5f - 0.5f*distance/k, 0, 1);
+            p += parentNormal * (fade * (height - distance) - 0.05f*k*weight);
+            normal = normalize(normal * (1 - weight) + parentNormal * weight);
+        }
+        return barkVert(p, normal, u, vOffset - ring.arc, sideTex, tint);
+    }
 
     void tube(const Ring& a, const Ring& b, int sides) {
         float len = std::max(length(b.c - a.c), 1e-3f);
@@ -126,18 +162,20 @@ struct BarkWriter {
             Vec3 na = normalize(a.u * c - a.v * s + a.t * slope);
             Vec3 nb = normalize(b.u * c - b.v * s + b.t * slope);
             float u = uOffset + wraps * (float)k / (float)sides;
-            verts.push_back(barkVert(point(a, c, s), na, u, vOffset - a.arc, sideTex, tint));
-            verts.push_back(barkVert(point(b, c, s), nb, u, vOffset - b.arc, sideTex, tint));
+            verts.push_back(sideVertex(a, c, s, na, u));
+            verts.push_back(sideVertex(b, c, s, nb, u));
         }
         for (int k = 0; k < sides; ++k) {
             uint32_t a0 = base + 2 * k, b0 = a0 + 1, a1 = a0 + 2, b1 = a0 + 3;
-            idx.insert(idx.end(), {a0, a1, b1, a0, b1, b0});
+            idx.insert(idx.end(), {a0, a1, b1});
+            if (b.r > 0) idx.insert(idx.end(), {a0, b1, b0});
         }
         if (stats) ++stats->spans;
     }
 
     // facing = +1: cap faces along the tangent (end of a span), -1: against it.
     void cap(const Ring& r, int sides, float facing) {
+        if (r.r <= 0) return;
         Vec3 n = r.t * facing;
         uint32_t c = (uint32_t)verts.size();
         // End grain fills the unit square: centre (0.5, 0.5), bark ring at the edge.
@@ -343,22 +381,40 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
 
         // Trunk base: sink the first ring below the lowest ground around the
         // trunk so sloped terrain never shows a gap under the tree.
-        int rx = floorToInt(t.root.x), ry = floorToInt(t.root.y), rz = floorToInt(t.root.z);
-        bool baseDrawn = crossSectionWood(rx, ry, rz, t.baseRadius) && !skipped(rx, ry, rz);
-        if (t.giant) // any of the four trunk columns still standing
-            for (int q = 0; q < 4 && !baseDrawn; ++q) {
-                int qx = rx - (q & 1), qz = rz - (q >> 1);
-                baseDrawn = isWood(qx, ry, qz) && !skipped(qx, ry, qz);
-            }
         float groundMin = t.root.y;
         for (int i = 0; i < 4; ++i) {
             float ox = (i & 1 ? 1.0f : -1.0f) * t.baseRadius, oz = (i & 2 ? 1.0f : -1.0f) * t.baseRadius;
             groundMin = std::min(groundMin, terrainHeight(t.root.x + ox, t.root.z + oz));
         }
 
+        const bool unifiedBase = t.giant;
+        if (unifiedBase) emitLargeTreeWood(world, chunk, t, groundMin, skip, verts, idx, stats);
         for (const TreeSegment& s : t.segments) {
+            if (unifiedBase && s.level <= 1 && s.kind != SEG_TWIG) continue;
             if (s.nodeCount < 2) continue;
             frames.build(t, s);
+            w.tree = &t;
+            w.socket = nullptr;
+            const TreeNode& bud = t.node(s, 0);
+            int bx = floorToInt(bud.p.x), by = floorToInt(bud.p.y), bz = floorToInt(bud.p.z);
+            if (s.parent >= 0 && !skipped(bx, by, bz) &&
+                (isWood(bx, by, bz) || (t.segments[s.parent].kind == SEG_TWIG && world.getBlock(bx, by, bz) == TREE_LEAF))) {
+                w.socket = &t.segments[s.parent];
+                w.blendWidth = std::max(0.035f, bud.r * 1.15f);
+            }
+            auto emitPiece = [&](uint32_t piece, float k0, float k1, int sides, Ring a, const Ring& b) {
+                if (w.socket && a.arc < 8.0f * w.blendWidth) {
+                    float step = 0.6f * w.blendWidth;
+                    for (float arc = (std::floor(a.arc / step) + 1) * step;
+                         arc < std::min(b.arc - 0.0001f, 8.0f * w.blendWidth); arc += step) {
+                        float fraction = (arc - frames.nodeArc[piece]) / (frames.nodeArc[piece + 1] - frames.nodeArc[piece]);
+                        Ring next = frames.at(t, s, piece, clampf(fraction, k0, k1));
+                        w.tube(a, next, sides);
+                        a = next;
+                    }
+                }
+                w.tube(a, b, sides);
+            };
             {
                 // Each segment gets its own patch of bark and end grain.
                 uint32_t h = t.seed * 0x9E3779B1u + (uint32_t)(&s - t.segments.data()) * 0x85EBCA6Bu;
@@ -392,7 +448,7 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
                 bool drawn = isWood(ax, ay, az) || world.getBlock(floorToInt(b.x), floorToInt(b.y), floorToInt(b.z)) == TREE_LEAF;
                 if (!drawn) continue;
                 for (uint32_t i = 0; i + 1 < s.nodeCount; ++i)
-                    w.tube(frames.at(t, s, i, 0.0f), frames.at(t, s, i, 1.0f), sides);
+                    emitPiece(i, 0, 1, sides, frames.at(t, s, i, 0.0f), frames.at(t, s, i, 1.0f));
                 w.cap(frames.at(t, s, s.nodeCount - 2, 1.0f), sides, 1.0f);
                 if (stats) ++stats->twigs;
                 continue;
@@ -411,8 +467,7 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
                     float km = 0.5f * (k0 + k1);
                     Vec3 m = a.p + (b.p - a.p) * km;
                     Span sp{i, k0, k1, floorToInt(m.x), floorToInt(m.y), floorToInt(m.z), false};
-                    if (s.kind == SEG_ROOT) sp.drawn = baseDrawn;
-                    else sp.drawn = crossSectionWood(sp.x, sp.y, sp.z, lerpf(a.r, b.r, km)) && !skipped(sp.x, sp.y, sp.z);
+                    sp.drawn = crossSectionWood(sp.x, sp.y, sp.z, lerpf(a.r, b.r, km)) && !skipped(sp.x, sp.y, sp.z);
                     spans.push_back(sp);
                     k0 = k1;
                 }
@@ -420,6 +475,8 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
 
             // Runs of drawn spans on the same straight piece, owned here, become
             // one tube: the voxel cuts only matter where wood is missing.
+            if (w.socket && std::any_of(spans.begin(), spans.end(), [](const Span& span) { return !span.drawn; }))
+                w.socket = nullptr; // A mined end must meet its flat cut face exactly.
             for (size_t i = 0; i < spans.size();) {
                 const Span& first = spans[i];
                 if (!first.drawn || !ownedHere(first.x, first.z)) {
@@ -433,10 +490,10 @@ void emitTreeBark(const World& world, const Chunk& chunk, const std::function<bo
                 Ring a = frames.at(t, s, first.piece, first.k0);
                 Ring b = frames.at(t, s, spans[j].piece, spans[j].k1);
                 if (s.kind == SEG_TRUNK && s.parent < 0 && i == 0) a.c.y = std::min(a.c.y, groundMin - 0.15f);
-                w.tube(a, b, sides);
+                emitPiece(first.piece, first.k0, spans[j].k1, sides, a, b);
                 if (i > 0 && !spans[i - 1].drawn) w.cap(a, sides, -1.0f);
                 bool last = j + 1 == spans.size();
-                if ((!last && !spans[j + 1].drawn) || (last && s.kind != SEG_ROOT)) w.cap(b, sides, 1.0f);
+                if (last || !spans[j + 1].drawn) w.cap(b, sides, 1.0f);
                 i = j + 1;
             }
         }

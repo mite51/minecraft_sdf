@@ -5,6 +5,7 @@
 #include "imgui_impl_vulkan.h"
 #include "renderer.h"
 #include "sdf_editor.h"
+#include "memory_usage.h"
 
 #include <cmath>
 #include <filesystem>
@@ -36,6 +37,10 @@ struct PaletteContext {
     float        fps = 60.0f;
     MaterialMode* materialMode = nullptr;
     bool*        wireframe = nullptr;
+    float*       fogDistance = nullptr;
+    int*         generationDistance = nullptr;
+    MemoryUsage  memoryUsage;
+    int          loadedChunks = 0;
 };
 
 inline PaletteAction drawSDFPalette(SDFEditor& e, bool expanded, bool captured, int hoverIdx,
@@ -81,6 +86,15 @@ inline PaletteAction drawSDFPalette(SDFEditor& e, bool expanded, bool captured, 
     if (expanded) {
         ImGui::Separator();
         ImGui::TextDisabled("GPU: %s  |  FPS: %.1f", ctx.gpuName, ctx.fps);
+        if (ctx.memoryUsage.available) {
+            ImGui::Text("RAM: %.0f MiB  |  Private: %.0f MiB",
+                        ctx.memoryUsage.residentMiB, ctx.memoryUsage.privateMiB);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("RAM: resident memory used by this application.\nPrivate: committed private memory, including paged-out data.\nUpdated twice per second. GPU memory is separate.");
+        } else {
+            ImGui::TextDisabled("RAM: unavailable");
+        }
+        ImGui::TextDisabled("Loaded chunks: %d", ctx.loadedChunks);
 
         if (ctx.materialMode) {
             int sm = (int)(*ctx.materialMode);
@@ -92,6 +106,19 @@ inline PaletteAction drawSDFPalette(SDFEditor& e, bool expanded, bool captured, 
         if (ctx.wireframe) {
             ImGui::SameLine();
             ImGui::Checkbox("Wireframe", ctx.wireframe);
+        }
+        if (ctx.fogDistance) {
+            ImGui::SetNextItemWidth(185);
+            ImGui::SliderFloat("Fog distance", ctx.fogDistance, 0.5f, 4.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("1x is the default. Higher values push fog farther away.\nIncrease Generation distance to load more terrain if its edge becomes visible.");
+        }
+        if (ctx.generationDistance) {
+            ImGui::SetNextItemWidth(185);
+            ImGui::SliderInt("Generation distance", ctx.generationDistance, 2, 40, "%d chunks", ImGuiSliderFlags_AlwaysClamp);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Terrain generation and rendering radius (16 blocks per chunk).\nExtra neighboring chunks are generated for seamless meshing.\nLarger distances use more memory and load gradually.");
+            ImGui::TextDisabled("Terrain radius: %d blocks", *ctx.generationDistance * CHUNK_SIZE);
         }
 
         // ---- Building / Painting / Mining Tools ----

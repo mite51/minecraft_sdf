@@ -161,7 +161,8 @@ int grassTopY(int wx, int wz, bool allowRaise) {
 }
 
 float forestDensity(float x, float z) {
-    return smoothstepf(-0.25f, 0.35f, fbm2(x * 0.012f, z * 0.012f, 2, 131));
+    // Large woodlands separated by open plains (about half the map is open).
+    return smoothstepf(0.0f, 0.32f, fbm2(x * 0.0065f, z * 0.0065f, 2, 131));
 }
 
 // ------------------------------------------------------------------ world --

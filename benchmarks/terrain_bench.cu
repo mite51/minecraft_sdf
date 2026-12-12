@@ -71,6 +71,9 @@ static void checkMesh(const std::vector<Vertex>& a,const std::vector<uint32_t>& 
 static void run(const char* scene,int x0,int z0,bool mined,int repeats) {
     constexpr int N=BENCH_CHUNK_SIZE, area=64;
     ::World source;
+    // The microbenchmark measures the column mesher. Skeleton geometry is
+    // emitted separately and covered by the runtime and tree integration tests.
+    source.settings.legacyTrees=true;
     int firstX=x0/N-1,firstZ=z0/N-1,width=area/N+2;
     for(int z=firstZ*N/16;z<(firstZ+width)*N/16;++z)
         for(int x=firstX*N/16;x<(firstX+width)*N/16;++x) source.generate(x,z);

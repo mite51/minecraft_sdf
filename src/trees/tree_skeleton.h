@@ -18,14 +18,13 @@ enum TreeSegmentKind : uint8_t {
     SEG_TRUNK = 0, // main leader
     SEG_LIMB,      // branch thick enough to voxelize
     SEG_TWIG,      // thinner than twigCutoff: visual only, owned by the voxel it attaches to
-    SEG_ROOT,      // root flare into the ground
 };
 
 struct TreeSegment {
     uint32_t firstNode = 0; // into TreeSkeleton::nodes
     uint32_t nodeCount = 0; // >= 2, a polyline
     int32_t parent = -1;    // parent segment, -1 for the trunk
-    uint8_t level = 0;      // 0 = trunk/roots, 1 = primary limb, 2+ = children
+    uint8_t level = 0;      // 0 = trunk, 1 = primary limb, 2+ = children
     TreeSegmentKind kind = SEG_TRUNK;
     // Large trunks: a vertical axis on a block corner with radius >= 0.75, so
     // it fills exactly the 2x2 block columns around the axis. Meshed as four

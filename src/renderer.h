@@ -3,6 +3,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -20,10 +21,16 @@ struct ResidentMeshBatch {
     void* cudaReady = nullptr;
 };
 
+struct CardRange {
+    uint32_t first, count;
+    int treeSlot; // -1 for foliage without a prototype
+};
+
 struct Mesh {
     VkBuffer buffer = VK_NULL_HANDLE; // vertices followed by indices
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize indexOffset = 0;
+    std::vector<CardRange> cardRanges;
     uint32_t indexCount = 0;       // opaque triangles
     uint32_t cutoutIndexCount = 0; // leaf cards, right after the opaque indices
     std::shared_ptr<SharedMeshStorage> shared;
@@ -32,7 +39,25 @@ struct Mesh {
 struct DrawItem {
     const Mesh* mesh;
     Vec3 offset;
+    // Empty by default: submit the original contiguous cutout draw.
+    bool selectCards = false;
+    std::vector<CardRange> visibleCards;
 };
+
+struct ClumpInstance {
+    Vec3 center, radii;
+    float cosine, sine;
+    Vec3 tint;
+};
+struct InstanceRange { uint32_t first, count; };
+struct ClumpBatch {
+    std::vector<InstanceRange> visible;
+    Mesh* mesh = nullptr;
+    uint32_t indexCount = 0;
+    std::vector<ClumpInstance> instances;
+};
+// Two species, five variations, two index counts per shared mesh.
+using ClumpBatches = std::array<ClumpBatch, 20>;
 
 enum class MaterialMode { Procedural, Classic, Baked, Generated, FeatureOverlay, Count };
 inline const char* materialModeName(MaterialMode mode) {
@@ -51,6 +76,10 @@ struct FrameParams {
     Vec3 sunDir;
     Vec3 skyColor;
     float fogStart = 100, fogEnd = 200;
+    uint64_t clumpRevision = 0;
+    const ClumpBatches* clumps = nullptr;
+    bool drawLeafCards = true;
+    bool timeFoliage = false;
     bool wireframe = false;
     MaterialMode materialMode = MaterialMode::Procedural;
 };
@@ -73,6 +102,11 @@ public:
     void drawFrame(const FrameParams& params, const std::vector<DrawItem>& items,
                    const std::vector<LineVertex>& worldLines, const std::vector<LineVertex>& hudLines);
 
+    uint64_t clumpUploads = 0;
+    double cardMs = 0, sceneMs = 0;
+    struct FrameCpuTimes {
+        double waitMs = 0, recordMs = 0, submitMs = 0, presentMs = 0;
+    } frameCpu;
     void notifyResized() { resized_ = true; }
     // Saves the next frame drawn to `path` as a PNG (debugging / --screenshot).
     void requestScreenshot(const std::string& path) { screenshotPath_ = path; }
@@ -137,6 +171,12 @@ private:
     VkPipelineLayout terrainLayout_ = VK_NULL_HANDLE;
     VkPipeline terrainPipeline_ = VK_NULL_HANDLE;
     VkPipeline wireframePipeline_ = VK_NULL_HANDLE;
+    VkPipeline clumpPipeline_ = VK_NULL_HANDLE;
+    VkBuffer clumpBuffers_[FRAMES]{};
+    VkDeviceMemory clumpMemory_[FRAMES]{};
+    void* clumpMapped_[FRAMES]{};
+    uint64_t uploadedClumps_[FRAMES]{};
+    size_t clumpCapacity_[FRAMES]{};
     VkPipeline cutoutPipeline_ = VK_NULL_HANDLE; // double-sided, alpha-tested leaf cards
     VkPipelineLayout lineLayout_ = VK_NULL_HANDLE;
     VkPipeline linePipeline_ = VK_NULL_HANDLE;
@@ -148,6 +188,10 @@ private:
     VkDeviceMemory lineMemory_[FRAMES]{};
     void* lineMapped_[FRAMES]{};
 
+    VkQueryPool foliageQueries_ = VK_NULL_HANDLE;
+    float timestampPeriod_ = 0;
+    uint64_t timestampMask_ = 0;
+    bool timedFrame_[FRAMES]{};
     int frame_ = 0;
     uint64_t frameCounter_ = 0;
     bool resized_ = false;

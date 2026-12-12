@@ -33,7 +33,7 @@ add_subdirectory(third_party/glfw)
 set(SHADER_OUT_DIR "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${SHADER_OUT_DIR}")
 set(SHADER_OUTPUTS)
-foreach(shader terrain.vert terrain.frag line.vert line.frag)
+foreach(shader clump.vert terrain.vert terrain.frag line.vert line.frag)
     set(src "${CMAKE_SOURCE_DIR}/shaders/${shader}")
     set(out "${SHADER_OUT_DIR}/${shader}.inc")
     add_custom_command(
@@ -94,6 +94,17 @@ add_library(sdf_ui STATIC
 target_include_directories(sdf_ui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_link_libraries(sdf_ui PUBLIC Vulkan::Vulkan glfw)
 
+set(TREE_SOURCES
+    src/trees/tree_species.cpp
+    src/trees/tree_skeleton.cpp
+    src/trees/tree_cache.cpp
+    src/trees/tree_placement.cpp
+    src/trees/tree_voxelize.cpp
+    src/trees/tree_mesher.cpp
+    src/trees/oak_wood.cpp
+    src/trees/tree_canopy.cpp
+)
+
 # ---- Main Executable ---------------------------------------------------------
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(BENCH_CORE "${CMAKE_BINARY_DIR}/generated/terrain_bench_core.inl")
@@ -119,13 +130,7 @@ add_executable(MineCraftSDF
     src/sdf_scenes.cpp
     src/renderer.cpp
     src/sprites.cpp
-    src/trees/tree_species.cpp
-    src/trees/tree_skeleton.cpp
-    src/trees/tree_cache.cpp
-    src/trees/tree_placement.cpp
-    src/trees/tree_voxelize.cpp
-    src/trees/tree_mesher.cpp
-    src/trees/tree_canopy.cpp
+    ${TREE_SOURCES}
 )
 set_target_properties(MineCraftSDF PROPERTIES OUTPUT_NAME minecraft_sdf)
 add_dependencies(MineCraftSDF shaders)
@@ -144,7 +149,7 @@ endif()
 # ---- Automated Unit & GPU Integration Tests ----------------------------------
 option(BUILD_TERRAIN_BENCHMARKS "Build production-derived CPU/CUDA terrain benchmarks" OFF)
 if(BUILD_TERRAIN_BENCHMARKS)
-    add_executable(RuntimeTerrainBench benchmarks/runtime_terrain_bench.cpp src/world.cpp src/terrain_mesh.cpp src/sdf_world.cpp src/sdf_scenes.cpp src/renderer.cpp src/sprites.cpp)
+    add_executable(RuntimeTerrainBench benchmarks/runtime_terrain_bench.cpp src/world.cpp src/terrain_mesh.cpp src/sdf_world.cpp src/sdf_scenes.cpp src/renderer.cpp src/sprites.cpp ${TREE_SOURCES})
     add_dependencies(RuntimeTerrainBench shaders)
     target_include_directories(RuntimeTerrainBench PRIVATE "${SHADER_OUT_DIR}" third_party src)
     target_compile_definitions(RuntimeTerrainBench PRIVATE ASSET_DIR="${CMAKE_SOURCE_DIR}/assets" NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -159,7 +164,7 @@ if(BUILD_TERRAIN_BENCHMARKS)
         add_test(NAME ResidentTerrainStreamingSmoke COMMAND MineCraftSDF --stream-smoke 36 --radius 5 --baseline)
     endif()
     foreach(size 16 32 64)
-        add_executable(TerrainBench${size} benchmarks/terrain_bench.cu src/world.cpp src/terrain_mesh.cpp)
+        add_executable(TerrainBench${size} benchmarks/terrain_bench.cu src/world.cpp src/terrain_mesh.cpp ${TREE_SOURCES})
         add_dependencies(TerrainBench${size} terrain_mesher_core)
         target_include_directories(TerrainBench${size} PRIVATE src "${CMAKE_BINARY_DIR}/generated")
         target_compile_definitions(TerrainBench${size} PRIVATE BENCH_CHUNK_SIZE=${size} NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -180,15 +185,9 @@ if(BUILD_TESTING)
         src/sdf_world.cpp
         src/sdf_editor.cpp
         src/sdf_scenes.cpp
-        src/trees/tree_species.cpp
-        src/trees/tree_skeleton.cpp
-        src/trees/tree_cache.cpp
-        src/trees/tree_placement.cpp
-        src/trees/tree_voxelize.cpp
-        src/trees/tree_mesher.cpp
-        src/trees/tree_canopy.cpp
+        ${TREE_SOURCES}
     )
-    target_include_directories(SDFTests PRIVATE src)
+    target_include_directories(SDFTests PRIVATE src ${Vulkan_INCLUDE_DIRS})
     target_compile_definitions(SDFTests PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
     target_link_libraries(SDFTests PRIVATE sdf_engine)
     if(MSVC)

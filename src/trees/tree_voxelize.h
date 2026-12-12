@@ -16,6 +16,10 @@
 
 struct Chunk;
 
+// Leaf occupancy only, with the same clump boundary noise as world generation.
+void forEachTreeLeaf(const TreeSkeleton& tree, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,
+                     const std::function<void(int, int, int)>& visit);
+
 // Calls fn(x, y, z, wood) for every voxel of the tree inside the inclusive
 // world-space box [min, max] (wood voxels may be reported more than once).
 void forEachTreeVoxel(const TreeSkeleton& t, int minX, int minY, int minZ, int maxX, int maxY, int maxZ,

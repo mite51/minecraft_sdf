@@ -19,6 +19,7 @@ struct VoxelEdit {
 };
 
 struct SDFState {
+    bool hasTreeEdit(Vec3 boundsMin, Vec3 boundsMax) const;
     std::vector<SDFPrimitive> primitives;
     std::map<std::pair<int, int>, Finish> terrainPaint; // (wx, wz) -> Finish override
     std::vector<VoxelEdit> voxelEdits;
@@ -60,6 +61,7 @@ class SDFLandscape {
 public:
     World terrain;
     SDFState state;
+    uint64_t treeEditRevision = 0;
     ChunkSDFEngine engine;
     RefinementParams refineParams;
 

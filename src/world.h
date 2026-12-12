@@ -24,6 +24,7 @@
 constexpr int CHUNK_SIZE = 16;
 constexpr int CHUNK_HEIGHT = 128;
 constexpr int CORNERS = CHUNK_SIZE + 1;
+inline Vec3 worldSunDirection() { return normalize(Vec3(0.45f, 0.80f, 0.32f)); }
 // Lowest a heightmapped top vertex may drop, as a fraction of the block.
 // 0 = all the way down to the block's floor.
 constexpr float MIN_BLOCK_HEIGHT = 0.0f;

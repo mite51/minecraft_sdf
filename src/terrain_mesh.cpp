@@ -591,6 +591,14 @@ void meshChunk(const World& world, const Chunk& chunk,
     emitTreeCanopy(world, chunk, nullptr, outVerts, outIndices);
 }
 
+void meshGeneratedTrees(const World& world, const Chunk& chunk,
+                        std::vector<Vertex>& outVerts, std::vector<uint32_t>& outIndices) {
+    outVerts.clear();
+    outIndices.clear();
+    emitTreeBark(world, chunk, nullptr, outVerts, outIndices);
+    emitTreeCanopy(world, chunk, nullptr, outVerts, outIndices);
+}
+
 void appendTreesOnly(const World& world, const Chunk& chunk,
                      const std::function<bool(float x, float y, float z)>& skipFn,
                      std::vector<Vertex>& outVerts,

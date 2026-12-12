@@ -327,6 +327,7 @@ void SDFLandscape::rebuildIndex() {
 }
 
 void SDFLandscape::setState(SDFState next) {
+    ++treeEditRevision;
     auto touchAll = [&](const SDFState& s) {
         for (const auto& p : s.primitives)
             invalidateBounds(p.aabbMin.x, p.aabbMin.z, p.aabbMax.x, p.aabbMax.z);
@@ -347,6 +348,7 @@ void SDFLandscape::setState(SDFState next) {
 }
 
 void SDFLandscape::updatePrimitive(const SDFPrimitive& prim) {
+    ++treeEditRevision;
     SDFPrimitive copy = prim;
     computePrimitiveAABB(copy);
     auto it = std::find_if(state.primitives.begin(), state.primitives.end(),
@@ -367,6 +369,7 @@ void SDFLandscape::removePrimitive(int id) {
     if (it == state.primitives.end()) return;
     float x0 = it->aabbMin.x, z0 = it->aabbMin.z, x1 = it->aabbMax.x, z1 = it->aabbMax.z;
     state.primitives.erase(it);
+    ++treeEditRevision;
     rebuildIndex();
     invalidateBounds(x0, z0, x1, z1);
 }
@@ -378,6 +381,18 @@ void SDFLandscape::setTerrainPaint(int wx, int wz, Finish f) {
         if (finish != (uint8_t)f) { finish = (uint8_t)f; ++c->revision; }
     }
     invalidateBounds((float)wx, (float)wz, (float)(wx + 1), (float)(wz + 1));
+}
+
+// Edited crowns keep their chunk-clipped cards, including on the far side of a chunk seam.
+bool SDFState::hasTreeEdit(Vec3 lo, Vec3 hi) const {
+    for (const auto& v : voxelEdits)
+        if (v.x + 1 >= lo.x && v.x <= hi.x && v.y + 1 >= lo.y && v.y <= hi.y && v.z + 1 >= lo.z && v.z <= hi.z)
+            return true;
+    for (const auto& p : primitives)
+        if (p.aabbMax.x + .5f >= lo.x && p.aabbMin.x - .5f <= hi.x &&
+            p.aabbMax.y + .5f >= lo.y && p.aabbMin.y - .5f <= hi.y &&
+            p.aabbMax.z + .5f >= lo.z && p.aabbMin.z - .5f <= hi.z) return true;
+    return false;
 }
 
 void SDFLandscape::setVoxelEdit(int bx, int by, int bz, uint8_t mat) {
@@ -404,6 +419,7 @@ void SDFLandscape::setVoxelEdit(int bx, int by, int bz, uint8_t mat) {
                        [&](const VoxelEdit& v) { return v.x == bx && v.y == by && v.z == bz; }),
         state.voxelEdits.end());
     state.voxelEdits.push_back({bx, by, bz, mat, maxPid});
+    ++treeEditRevision;
 
     if (c) {
         int lx = bx & 15, lz = bz & 15;

@@ -44,6 +44,9 @@ namespace {
 const uint32_t TERRAIN_VERT[] = {
 #include "terrain.vert.inc"
 };
+const uint32_t CLUMP_VERT[] = {
+#include "clump.vert.inc"
+};
 const uint32_t TERRAIN_FRAG[] = {
 #include "terrain.frag.inc"
 };
@@ -209,6 +212,13 @@ void Renderer::pickDevice() {
     if (physical_ == VK_NULL_HANDLE) throw std::runtime_error("No GPU supports drawing to this window");
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical_, &props);
+    uint32_t familyCount;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical_, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical_, &familyCount, families.data());
+    unsigned bits = families[queueFamily_].timestampValidBits;
+    timestampMask_ = bits ? UINT64_MAX >> (64 - bits) : 0;
+    timestampPeriod_ = props.limits.timestampPeriod;
     std::strncpy(deviceName_, props.deviceName, sizeof(deviceName_) - 1);
     deviceName_[sizeof(deviceName_) - 1] = '\0';
     if (residentTerrain_) {
@@ -700,7 +710,7 @@ void Renderer::createPipelines() {
 
     auto build = [&](VkShaderModule vs, VkShaderModule fs, const VkVertexInputBindingDescription& binding,
                      const std::vector<VkVertexInputAttributeDescription>& attrs, VkPrimitiveTopology topology,
-                     VkPolygonMode polygonMode, VkCullModeFlags cull, VkPipelineLayout layout) {
+                     VkPolygonMode polygonMode, VkCullModeFlags cull, VkPipelineLayout layout, bool instanced = false) {
         VkPipelineShaderStageCreateInfo stages[2]{};
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -712,8 +722,9 @@ void Renderer::createPipelines() {
 
         VkPipelineVertexInputStateCreateInfo vin{};
         vin.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-        vin.vertexBindingDescriptionCount = 1;
-        vin.pVertexBindingDescriptions = &binding;
+        VkVertexInputBindingDescription bindings[] = {binding, {1, sizeof(ClumpInstance), VK_VERTEX_INPUT_RATE_INSTANCE}};
+        vin.vertexBindingDescriptionCount = instanced ? 2 : 1;
+        vin.pVertexBindingDescriptions = bindings;
         vin.vertexAttributeDescriptionCount = (uint32_t)attrs.size();
         vin.pVertexAttributeDescriptions = attrs.data();
 
@@ -797,6 +808,16 @@ void Renderer::createPipelines() {
     if (hasFillModeNonSolid_)
         wireframePipeline_ = build(tv, tf, tb, ta, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_LINE,
                                    VK_CULL_MODE_BACK_BIT, terrainLayout_);
+
+    auto ca = ta;
+    ca.push_back({5, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(ClumpInstance, center)});
+    ca.push_back({6, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(ClumpInstance, radii)});
+    ca.push_back({7, 1, VK_FORMAT_R32G32_SFLOAT, offsetof(ClumpInstance, cosine)});
+    ca.push_back({8, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(ClumpInstance, tint)});
+    VkShaderModule cv = makeShader(CLUMP_VERT, sizeof(CLUMP_VERT));
+    clumpPipeline_ = build(cv, tc, tb, ca, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL,
+                           VK_CULL_MODE_NONE, terrainLayout_, true);
+    vkDestroyShaderModule(device_, cv, nullptr);
 
     VkVertexInputBindingDescription lb{0, sizeof(LineVertex), VK_VERTEX_INPUT_RATE_VERTEX};
     std::vector<VkVertexInputAttributeDescription> la = {
@@ -969,8 +990,17 @@ Mesh* Renderer::createMesh(const std::vector<Vertex>& vertices, const std::vecto
     std::vector<uint32_t> indices;
     indices.reserve(sourceIndices.size());
     std::vector<uint32_t> cards;
+    std::vector<CardRange> ranges;
     for (size_t i = 0; i + 2 < sourceIndices.size(); i += 3) {
-        auto& dst = isTreeCardVertex(vertices[sourceIndices[i]]) ? cards : indices;
+        const Vertex& v = vertices[sourceIndices[i]];
+        bool card = isTreeCardVertex(v);
+        if (card) {
+            int slot = ((int)(uint8_t)v.normal[3] << 8 | v.blend[3]) - 1;
+            if (ranges.empty() || ranges.back().treeSlot != slot)
+                ranges.push_back({(uint32_t)cards.size(), 0, slot});
+            ranges.back().count += 3;
+        }
+        auto& dst = card ? cards : indices;
         dst.insert(dst.end(), sourceIndices.begin() + (std::ptrdiff_t)i, sourceIndices.begin() + (std::ptrdiff_t)i + 3);
     }
     const uint32_t opaqueCount = (uint32_t)indices.size();
@@ -990,6 +1020,7 @@ Mesh* Renderer::createMesh(const std::vector<Vertex>& vertices, const std::vecto
     vkUnmapMemory(device_, stagingMem);
 
     Mesh* m = new Mesh();
+    m->cardRanges = std::move(ranges);
     m->indexOffset = vbytes; // sizeof(Vertex) is a multiple of 4, so indices stay aligned
     m->indexCount = opaqueCount;
     m->cutoutIndexCount = (uint32_t)cards.size();
@@ -1104,7 +1135,24 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
     glfwGetFramebufferSize(window_, &fbw, &fbh);
     if (fbw == 0 || fbh == 0) return; // minimised
 
+    const auto profileTime = [&] { return params.timeFoliage ? glfwGetTime() : 0.0; };
+    double waitStart = profileTime();
     vkWaitForFences(device_, 1, &inFlight_[frame_], VK_TRUE, UINT64_MAX);
+    if (params.timeFoliage && timestampMask_ && !foliageQueries_) {
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = 3 * FRAMES;
+        check(vkCreateQueryPool(device_, &info, nullptr, &foliageQueries_), "foliage timestamp pool");
+    }
+    uint32_t query = 3 * frame_;
+    if (timedFrame_[frame_]) {
+        uint64_t ticks[3];
+        if (vkGetQueryPoolResults(device_, foliageQueries_, query, 3, sizeof(ticks), ticks, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            cardMs = ((ticks[2] - ticks[1]) & timestampMask_) * double(timestampPeriod_) * 1e-6;
+            sceneMs = ((ticks[2] - ticks[0]) & timestampMask_) * double(timestampPeriod_) * 1e-6;
+        }
+    }
     collectRetired(false);
 
     uint32_t imageIndex = 0;
@@ -1114,7 +1162,32 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
         return;
     }
     if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) check(acq, "vkAcquireNextImageKHR");
+    double recordStart = profileTime();
     vkResetFences(device_, 1, &inFlight_[frame_]);
+
+    // This frame's fence has signalled, so its instance buffer can be reused or grown.
+    if (params.clumps && uploadedClumps_[frame_] != params.clumpRevision) {
+        uploadedClumps_[frame_] = params.clumpRevision;
+        ++clumpUploads;
+        size_t count = 0;
+        for (const auto& batch : *params.clumps) count += batch.instances.size();
+        if (count > clumpCapacity_[frame_]) {
+            if (clumpMapped_[frame_]) vkUnmapMemory(device_, clumpMemory_[frame_]);
+            vkDestroyBuffer(device_, clumpBuffers_[frame_], nullptr);
+            vkFreeMemory(device_, clumpMemory_[frame_], nullptr);
+            clumpCapacity_[frame_] = std::max(count, 2 * clumpCapacity_[frame_]);
+            createBuffer(clumpCapacity_[frame_] * sizeof(ClumpInstance), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         clumpBuffers_[frame_], clumpMemory_[frame_]);
+            check(vkMapMemory(device_, clumpMemory_[frame_], 0, VK_WHOLE_SIZE, 0, &clumpMapped_[frame_]), "map foliage instances");
+        }
+        auto* dst = static_cast<ClumpInstance*>(clumpMapped_[frame_]);
+        for (const auto& batch : *params.clumps) {
+            if (batch.instances.empty()) continue;
+            std::memcpy(dst, batch.instances.data(), batch.instances.size() * sizeof(ClumpInstance));
+            dst += batch.instances.size();
+        }
+    }
 
     // Line vertices for this frame.
     uint32_t worldCount=uint32_t(worldLines.size()),hudCount=uint32_t(hudLines.size());
@@ -1147,6 +1220,11 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,0,0,nullptr,1,&acquire,0,nullptr);
     }
 
+    timedFrame_[frame_] = params.timeFoliage && foliageQueries_;
+    if (timedFrame_[frame_]) {
+        vkCmdResetQueryPool(cmd, foliageQueries_, query, 3);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, foliageQueries_, query);
+    }
     VkClearValue clears[2]{};
     clears[0].color = {{params.skyColor.x, params.skyColor.y, params.skyColor.z, 1.0f}};
     clears[1].depthStencil = {1.0f, 0};
@@ -1186,19 +1264,41 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
         vkCmdBindIndexBuffer(cmd, item.mesh->buffer, item.mesh->indexOffset, VK_INDEX_TYPE_UINT32);
         if (item.mesh->indexCount) vkCmdDrawIndexed(cmd, item.mesh->indexCount, 1, 0, 0, 0);
     }
+    if (timedFrame_[frame_]) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, foliageQueries_, query + 1);
     // Leaf cards: same push constants, double-sided with alpha test. The
     // wireframe view keeps them in the wireframe pipeline.
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wire ? wireframePipeline_ : cutoutPipeline_);
     for (const DrawItem& item : items) {
-        if (!item.mesh->cutoutIndexCount) continue;
+        if (!params.drawLeafCards || !item.mesh->cutoutIndexCount) continue;
         float offset[4] = {item.offset.x, item.offset.y, item.offset.z, 0.0f};
         vkCmdPushConstants(cmd, terrainLayout_, stages, offsetof(TerrainPush, chunkOffset), sizeof(offset), offset);
         VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &item.mesh->buffer, &zero);
         vkCmdBindIndexBuffer(cmd, item.mesh->buffer, item.mesh->indexOffset, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, item.mesh->cutoutIndexCount, 1, item.mesh->indexCount, 0, 0);
+        if (item.selectCards) {
+            for (const CardRange& r : item.visibleCards)
+                vkCmdDrawIndexed(cmd, r.count, 1, item.mesh->indexCount + r.first, 0, 0);
+        } else {
+            vkCmdDrawIndexed(cmd, item.mesh->cutoutIndexCount, 1, item.mesh->indexCount, 0, 0);
+        }
     }
 
+    if (params.clumps && params.drawLeafCards) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, clumpPipeline_);
+        uint32_t firstInstance = 0;
+        for (const auto& batch : *params.clumps) {
+            if (batch.instances.empty()) continue;
+            VkBuffer bindings[] = {batch.mesh->buffer, clumpBuffers_[frame_]};
+            VkDeviceSize offsets[] = {0, 0};
+            vkCmdBindVertexBuffers(cmd, 0, 2, bindings, offsets);
+            vkCmdBindIndexBuffer(cmd, batch.mesh->buffer, batch.mesh->indexOffset, VK_INDEX_TYPE_UINT32);
+            uint32_t count = (uint32_t)batch.instances.size();
+            for (auto range : batch.visible)
+                vkCmdDrawIndexed(cmd, batch.indexCount, range.count, batch.mesh->indexCount, 0, firstInstance + range.first);
+            firstInstance += count;
+        }
+    }
+    if (timedFrame_[frame_]) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, foliageQueries_, query + 2);
     // Block outline (world space) and crosshair (screen space).
     if (worldCount + hudCount > 0) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, linePipeline_);
@@ -1263,8 +1363,10 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
     si.pCommandBuffers = &cmd;
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &renderFinished_[imageIndex];
+    double submitStart = profileTime();
     check(vkQueueSubmit(queue_, 1, &si, inFlight_[frame_]), "vkQueueSubmit");
     pendingResident_.clear();
+    double submitted = profileTime();
     if (shotBuffer) {
         vkWaitForFences(device_, 1, &inFlight_[frame_], VK_TRUE, UINT64_MAX);
         void* mapped = nullptr;
@@ -1286,7 +1388,11 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &imageIndex;
+    double presentStart = profileTime();
     VkResult pres = vkQueuePresentKHR(queue_, &pi);
+    if (params.timeFoliage)
+        frameCpu = {(recordStart - waitStart) * 1000, (submitStart - recordStart) * 1000,
+                    (submitted - submitStart) * 1000, (glfwGetTime() - presentStart) * 1000};
     if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || resized_) recreateSwapchain();
     else if (pres != VK_SUCCESS) check(pres, "vkQueuePresentKHR");
 
@@ -1300,15 +1406,20 @@ void Renderer::shutdown() {
     if(ImGui::GetCurrentContext()){
         ImGui_ImplVulkan_Shutdown();ImGui_ImplGlfw_Shutdown();ImGui::DestroyContext();
     }
+    vkDestroyQueryPool(device_, foliageQueries_, nullptr);
     collectRetired(true);
     pendingResident_.clear();
     for (int i = 0; i < FRAMES; ++i) {
+        if (clumpMapped_[i]) vkUnmapMemory(device_, clumpMemory_[i]);
+        vkDestroyBuffer(device_, clumpBuffers_[i], nullptr);
+        vkFreeMemory(device_, clumpMemory_[i], nullptr);
         vkDestroySemaphore(device_, imageAvailable_[i], nullptr);
         vkDestroyFence(device_, inFlight_[i], nullptr);
         vkDestroyBuffer(device_, lineBuffers_[i], nullptr);
         vkFreeMemory(device_, lineMemory_[i], nullptr);
     }
     vkDestroyPipeline(device_, terrainPipeline_, nullptr);
+    vkDestroyPipeline(device_, clumpPipeline_, nullptr);
     vkDestroyPipeline(device_, cutoutPipeline_, nullptr);
     if (wireframePipeline_) vkDestroyPipeline(device_, wireframePipeline_, nullptr);
     vkDestroyPipeline(device_, linePipeline_, nullptr);
