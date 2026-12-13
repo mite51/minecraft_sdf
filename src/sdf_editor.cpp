@@ -177,7 +177,7 @@ void SDFEditor::left(const SDFPick& hit, int hoverIdx, bool altVertical, bool tr
     if (mode == Mine) {
         if (!hit.hit) return;
         pushUndoSnapshot();
-        land.setVoxelEdit(hit.cellX, hit.cellY, hit.cellZ, AIR);
+        land.mineBlock(hit);
         notice = "Mined block";
         return;
     }
@@ -360,6 +360,12 @@ void SDFEditor::undo(bool redo) {
 bool SDFEditor::restore() {
     SDFState loaded;
     if (!loadSDFState(loaded, file)) return false;
+    if (requestedTreeLayout != TreeLayout::Unspecified) loaded.treeLayout = requestedTreeLayout;
+    if(loaded.treeLayout==TreeLayout::Unspecified) {
+        if(land.terrain.trees.prefabs && land.legacyEditsTouchTrees(loaded)) return false;
+        loaded.treeLayout=land.state.treeLayout;
+    }
+    if(loaded.treeLayout!=land.state.treeLayout) return false;
     pushUndoSnapshot();
     land.setState(std::move(loaded));
     selected = 0;

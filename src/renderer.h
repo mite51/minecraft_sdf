@@ -42,6 +42,7 @@ struct DrawItem {
     // Empty by default: submit the original contiguous cutout draw.
     bool selectCards = false;
     std::vector<CardRange> visibleCards;
+    uint8_t quarterTurns = 0; // prefab rotation about the root block centre
 };
 
 struct ClumpInstance {
@@ -58,6 +59,12 @@ struct ClumpBatch {
 };
 // Two species, five variations, two index counts per shared mesh.
 using ClumpBatches = std::array<ClumpBatch, 20>;
+struct ForestDraw { const Mesh* mesh; uint32_t first, count; };
+struct ForestFrame {
+    std::vector<std::array<float,4>> transforms;
+    std::vector<ForestDraw> draws;
+    uint64_t revision=0;
+};
 
 enum class MaterialMode { Procedural, Classic, Baked, Generated, FeatureOverlay, Count };
 inline const char* materialModeName(MaterialMode mode) {
@@ -78,6 +85,7 @@ struct FrameParams {
     float fogStart = 100, fogEnd = 200;
     uint64_t clumpRevision = 0;
     const ClumpBatches* clumps = nullptr;
+    const ForestFrame* forest = nullptr;
     bool drawLeafCards = true;
     bool timeFoliage = false;
     bool wireframe = false;
@@ -172,6 +180,8 @@ private:
     VkPipeline terrainPipeline_ = VK_NULL_HANDLE;
     VkPipeline wireframePipeline_ = VK_NULL_HANDLE;
     VkPipeline clumpPipeline_ = VK_NULL_HANDLE;
+    VkPipeline forestSolid_ = VK_NULL_HANDLE, forestCards_ = VK_NULL_HANDLE, forestWire_ = VK_NULL_HANDLE;
+    bool uploadedForest_[FRAMES]{};
     VkBuffer clumpBuffers_[FRAMES]{};
     VkDeviceMemory clumpMemory_[FRAMES]{};
     void* clumpMapped_[FRAMES]{};

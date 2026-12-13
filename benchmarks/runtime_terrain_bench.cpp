@@ -12,6 +12,7 @@
 #include "imgui_impl_vulkan.h"
 #include "../tests/terrain_mining_fixture.h"
 #include "../tests/source_jobs_fixture.h"
+#include "../tests/forest_fixture.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -56,6 +57,13 @@ int main(int argc,char** argv) {
         }
         if (argc == 2 && std::string(argv[1]) == "--check-source-jobs") {
             checkSourceJobs();
+            return 0;
+        }
+        if(argc==3 && std::string(argv[1])=="--check-prefab-forest") {
+            auto catalog=std::make_unique<TreePrefabs::Library>();
+            TreePrefabs::loadLibrary(*catalog,argv[2]);
+            checkSourceJobs(catalog.get());
+            checkForestEdits(*catalog,land);
             return 0;
         }
         std::string backend=argc>1?argv[1]:"gpu64",scene=argc>2?argv[2]:"hillside";

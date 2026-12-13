@@ -1,0 +1,4 @@
+# A Tree Lab recipe. Species and growth stage names are case-sensitive.
+species=Oak
+age=Adult
+seed=137

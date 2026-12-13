@@ -9,20 +9,33 @@
 
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <utility>
 #include <vector>
+
+struct MinedTreeBlock {
+    TreeKey instance;
+    uint8_t material;
+    bool inferred = false; // Older saves only recorded the edited world cell.
+};
 
 struct VoxelEdit {
     int x = 0, y = 0, z = 0;
     uint8_t material = AIR;
     int afterPrimId = 0; // chronological order relative to SDF primitives
+    std::optional<MinedTreeBlock> minedTree;
 };
 
+// Serialized values identify how generated trees must be reconstructed.
+enum class TreeLayout { Unspecified=-1, Procedural=0, BlockTrees=1, CanopyPrototypes=2, PrefabsV1=3 };
 struct SDFState {
+    TreeLayout treeLayout = TreeLayout::Unspecified;
     bool hasTreeEdit(Vec3 boundsMin, Vec3 boundsMax) const;
     std::vector<SDFPrimitive> primitives;
     std::map<std::pair<int, int>, Finish> terrainPaint; // (wx, wz) -> Finish override
     std::vector<VoxelEdit> voxelEdits;
+    std::vector<VoxelEdit> minedBlocksFor(const TreeKey& instance) const;
+    bool inferOldTreeEdits = false;
 };
 
 struct SDFPick {
@@ -62,6 +75,9 @@ public:
     World terrain;
     SDFState state;
     uint64_t treeEditRevision = 0;
+    bool prefabCellHidden(int x,int y,int z,uint8_t original) const;
+    std::optional<TreeKey> pointedTree(const SDFPick& hit) const;
+    bool legacyEditsTouchTrees(const SDFState& saved) const;
     ChunkSDFEngine engine;
     RefinementParams refineParams;
 
@@ -69,6 +85,7 @@ public:
     void updatePrimitive(const SDFPrimitive& prim);
     void removePrimitive(int id);
     void setTerrainPaint(int wx, int wz, Finish f);
+    void mineBlock(const SDFPick& hit);
     void setVoxelEdit(int bx, int by, int bz, uint8_t mat);
 
     void invalidateBounds(float minX, float minZ, float maxX, float maxZ, bool urgent = true);
@@ -92,6 +109,7 @@ public:
     int lastSdfTris() const { return m_lastTris; }
 
 private:
+    void applyVoxelEdit(VoxelEdit edit);
     void rebuildIndex();
     void applyStateToWorldChunk(Chunk& c);
     TerrainChunkUpload buildTerrainUpload(int cx, int cz, bool generateMissing = true);

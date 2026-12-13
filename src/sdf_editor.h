@@ -15,6 +15,7 @@ struct SDFHandle {
 class SDFEditor {
 public:
     SDFLandscape land;
+    TreeLayout requestedTreeLayout = TreeLayout::Unspecified;
 
     enum Mode { Mine = 0, Build = 1, Paint = 2 } mode = Build;
     PrimitiveType shape = SDF_ROUNDED_BOX;

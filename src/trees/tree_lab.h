@@ -14,12 +14,14 @@
 #include "../world.h"
 #include "../vertex.h"
 #include "tree_placement.h"
+#include "tree_prefab_preview.h"
 #include "tree_skeleton.h"
 
 struct TreeLab {
     enum Lineup { Single = 0, Seeds, AllSpecies, Ages };
 
     bool open = false;
+    TreePrefabPreview prefabs;
     int species = TREE_OAK;
     int seed = 1;
     int age = AGE_ADULT;
@@ -92,6 +94,12 @@ struct TreeLab {
         ImGui::SetNextWindowSize({330, 0}, ImGuiCond_Always);
         ImGui::Begin("Tree lab (2)", &open, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove);
 
+        ImGui::Checkbox("Prefab library", &prefabs.open);
+        if (prefabs.open) {
+            prefabs.drawUI();
+            ImGui::End();
+            return;
+        }
         const char* names[TREE_SPECIES_COUNT];
         for (int i = 0; i < TREE_SPECIES_COUNT; ++i) names[i] = treeSpecies(i).name;
         ImGui::SetNextItemWidth(160);

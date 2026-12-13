@@ -1,12 +1,14 @@
 #include "sdf_world.h"
 #include "sdf/SDFEval.cuh"
 #include "terrain_mesh.h"
+#include "trees/forest_library.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <set>
 
 namespace {
 
@@ -16,6 +18,22 @@ inline Vec3 toV3(float3 v) { return {v.x, v.y, v.z}; }
 // Margin beyond primitive AABB to also promote neighbor chunks to SDF mode,
 // guaranteeing SDF <-> CPU-terrain transitions always lie on untouched terrain!
 constexpr float kChunkPromoteMargin = 1.6f;
+
+// Each source chunk holds every placement crossing it. Stamping keeps the first
+// cell of equal material, with wood taking precedence over leaves.
+std::optional<TreeKey> treeAt(const TreePrefabs::Library& library, const Chunk& chunk,
+                              int x, int y, int z, uint8_t material) {
+    if (!isTreeBlock(material) || unsigned(y) >= CHUNK_HEIGHT ||
+        chunk.get(x & 15, y, z & 15) != material) return {};
+    for (const auto& key : chunk.prefabTrees) {
+        const auto local = TreePrefabs::localCell(key, x, y, z);
+        const auto& cells = library[TreePrefabs::slot(key)].cells;
+        for (const auto& cell : cells)
+            if (cell.x == local.x && cell.y == local.y && cell.z == local.z && cell.material == material)
+                return key;
+    }
+    return {};
+}
 
 } // namespace
 
@@ -209,7 +227,10 @@ void setPrimitiveHalfExtent(SDFPrimitive& p, int axis, float halfExt) {
 bool saveSDFState(const SDFState& state, const std::filesystem::path& path) {
     std::ofstream out(path);
     if (!out) return false;
-    out << "MINECRAFTSDF 2\n";
+    const int version = state.treeLayout == TreeLayout::Unspecified ? 2 :
+                        (state.treeLayout == TreeLayout::PrefabsV1 && !state.inferOldTreeEdits ? 4 : 3);
+    out << "MINECRAFTSDF " << version << '\n';
+    if (version >= 3) out << "TREE_LAYOUT " << int(state.treeLayout) << '\n';
     out << "PRIMS " << state.primitives.size() << "\n";
     for (const auto& p : state.primitives) {
         out << p.id << ' ' << p.type << ' ' << p.operation << ' ' << p.displacement << ' '
@@ -229,7 +250,16 @@ bool saveSDFState(const SDFState& state, const std::filesystem::path& path) {
     }
     out << "VOXELS " << state.voxelEdits.size() << "\n";
     for (const auto& ve : state.voxelEdits) {
-        out << ve.x << ' ' << ve.y << ' ' << ve.z << ' ' << (int)ve.material << ' ' << ve.afterPrimId << '\n';
+        out << ve.x << ' ' << ve.y << ' ' << ve.z << ' ' << (int)ve.material << ' ' << ve.afterPrimId;
+        if (version == 4) {
+            if (ve.minedTree) {
+                const auto& mined = *ve.minedTree;
+                const auto& k = mined.instance;
+                out << ' ' << (mined.inferred ? 2 : 1) << ' ' << int(mined.material) << ' '
+                    << k.x << ' ' << k.y << ' ' << k.z << ' ' << int(k.species) << ' ' << int(k.age) << ' ' << k.seed;
+            } else out << " 0";
+        }
+        out << '\n';
     }
     return out.good();
 }
@@ -239,9 +269,14 @@ bool loadSDFState(SDFState& state, const std::filesystem::path& path) {
     if (!in) return false;
     std::string tag;
     int version = 0;
-    if (!(in >> tag >> version) || tag != "MINECRAFTSDF" || (version != 1 && version != 2)) return false;
+    if (!(in >> tag >> version) || tag != "MINECRAFTSDF" || version<1 || version>4) return false;
 
     SDFState next;
+    if(version>=3) {
+        int layout;
+        if(!(in>>tag>>layout) || tag!="TREE_LAYOUT" || layout<0 || layout>int(TreeLayout::PrefabsV1)) return false;
+        next.treeLayout=TreeLayout(layout);
+    }
     size_t n = 0;
     if (!(in >> tag >> n) || tag != "PRIMS") return false;
     next.primitives.reserve(n);
@@ -276,7 +311,22 @@ bool loadSDFState(SDFState& state, const std::filesystem::path& path) {
             if (version >= 2) {
                 if (!(in >> afterPid)) return false;
             }
-            next.voxelEdits.push_back({x, y, z, (uint8_t)m, afterPid});
+            VoxelEdit edit{x, y, z, (uint8_t)m, afterPid};
+            if (version == 4) {
+                int owner;
+                if (!(in >> owner) || owner < 0 || owner > 2) return false;
+                if (owner) {
+                    TreeKey k;
+                    int original, species, age;
+                    if (!(in >> original >> k.x >> k.y >> k.z >> species >> age >> k.seed) ||
+                        (original != TREE_WOOD && original != TREE_LEAF) ||
+                        unsigned(species) >= TREE_SPECIES_COUNT || unsigned(age) >= AGE_COUNT) return false;
+                    k.species = uint8_t(species);
+                    k.age = uint8_t(age);
+                    edit.minedTree = MinedTreeBlock{k, uint8_t(original), owner == 2};
+                }
+            } else if (m == AIR) next.inferOldTreeEdits = true;
+            next.voxelEdits.push_back(edit);
         }
     }
     state = std::move(next);
@@ -338,6 +388,39 @@ void SDFLandscape::setState(SDFState next) {
             invalidateBounds((float)ve.x, (float)ve.z, (float)(ve.x + 1), (float)(ve.z + 1));
     };
     touchAll(state);
+    if (terrain.trees.prefabs) {
+        // Undo/reload can remove a voxel edit. Reconstruct the original columns before replay.
+        std::set<std::pair<int, int>> touched;
+        for (const auto& v : state.voxelEdits)
+            touched.emplace(v.x >> 4, v.z >> 4);
+        World base;
+        base.settings = terrain.settings;
+        base.trees.prefabs = terrain.trees.prefabs;
+        if (next.inferOldTreeEdits && next.treeLayout == TreeLayout::PrefabsV1) {
+            std::map<std::pair<int, int>, std::vector<VoxelEdit*>> oldHoles;
+            for (auto& v : next.voxelEdits)
+                if (v.material == AIR && unsigned(v.y) < CHUNK_HEIGHT)
+                    oldHoles[{v.x >> 4, v.z >> 4}].push_back(&v);
+            for (const auto& [coord, holes] : oldHoles) {
+                const auto* c = base.generate(coord.first, coord.second);
+                for (auto* v : holes) {
+                    auto material = c->get(v->x & 15, v->y, v->z & 15);
+                    auto key = treeAt(*base.trees.prefabs, *c, v->x, v->y, v->z, material);
+                    if (key) v->minedTree = MinedTreeBlock{*key, material, true};
+                }
+                base.chunks.clear();
+            }
+            next.inferOldTreeEdits = false;
+        }
+        for (auto [cx, cz] : touched)
+            if (auto* c = terrain.find(cx, cz)) {
+                auto* original = base.generate(cx, cz);
+                c->blocks = std::move(original->blocks);
+                std::copy_n(original->shapedY, 256, c->shapedY);
+                base.chunks.clear();
+                ++c->revision;
+            }
+    }
     state = std::move(next);
     rebuildIndex();
     // Apply voxel edits & terrain paint to already-loaded chunks
@@ -384,6 +467,39 @@ void SDFLandscape::setTerrainPaint(int wx, int wz, Finish f) {
 }
 
 // Edited crowns keep their chunk-clipped cards, including on the far side of a chunk seam.
+bool SDFLandscape::prefabCellHidden(int x, int y, int z, uint8_t original) const {
+    for (const auto& edit : state.voxelEdits)
+        if (edit.x == x && edit.y == y && edit.z == z && edit.material != original) return true;
+    float3 p = make_float3(x + .5f, y + .5f, z + .5f);
+    for (const auto& prim : state.primitives)
+        if (distToAABB(p, prim.aabbMin, prim.aabbMax) <= .35f && evalSinglePrimitive(prim, p, 0.f) <= .35f) return true;
+    return false;
+}
+bool SDFLandscape::legacyEditsTouchTrees(const SDFState& saved) const {
+    World oldWorld, prefabWorld;
+    oldWorld.settings = prefabWorld.settings = terrain.settings;
+    prefabWorld.trees.prefabs = terrain.trees.prefabs;
+    std::map<std::pair<int, int>, std::vector<const VoxelEdit*>> edits;
+    for (const auto& edit : saved.voxelEdits) {
+        if (unsigned(edit.y) < CHUNK_HEIGHT) edits[{edit.x >> 4, edit.z >> 4}].push_back(&edit);
+    }
+    for (const auto& [chunk, cells] : edits) {
+        for (World* w : {&oldWorld, &prefabWorld}) {
+            auto* c = w->generate(chunk.first, chunk.second);
+            for (const auto* edit : cells)
+                if (isTreeBlock(c->get(edit->x & 15, edit->y, edit->z & 15))) return true;
+            w->chunks.clear();
+        }
+    }
+    return false;
+}
+std::vector<VoxelEdit> SDFState::minedBlocksFor(const TreeKey& instance) const {
+    std::vector<VoxelEdit> blocks;
+    for (const auto& v : voxelEdits)
+        if (v.minedTree && v.minedTree->instance == instance) blocks.push_back(v);
+    return blocks;
+}
+
 bool SDFState::hasTreeEdit(Vec3 lo, Vec3 hi) const {
     for (const auto& v : voxelEdits)
         if (v.x + 1 >= lo.x && v.x <= hi.x && v.y + 1 >= lo.y && v.y <= hi.y && v.z + 1 >= lo.z && v.z <= hi.z)
@@ -395,7 +511,28 @@ bool SDFState::hasTreeEdit(Vec3 lo, Vec3 hi) const {
     return false;
 }
 
+std::optional<TreeKey> SDFLandscape::pointedTree(const SDFPick& hit) const {
+    if (!terrain.trees.prefabs || !hit.hit || hit.primId || hit.cutterId || !isTreeBlock(hit.material)) return {};
+    const auto* c = terrain.find(hit.cellX >> 4, hit.cellZ >> 4);
+    if (!c) return {};
+    return treeAt(*terrain.trees.prefabs, *c, hit.cellX, hit.cellY, hit.cellZ, hit.material);
+}
+
+void SDFLandscape::mineBlock(const SDFPick& hit) {
+    if (!hit.hit) return;
+    VoxelEdit edit{hit.cellX, hit.cellY, hit.cellZ, AIR};
+    if (auto owner = pointedTree(hit)) edit.minedTree = MinedTreeBlock{*owner, hit.material};
+    applyVoxelEdit(edit);
+}
+
 void SDFLandscape::setVoxelEdit(int bx, int by, int bz, uint8_t mat) {
+    applyVoxelEdit({bx, by, bz, mat});
+}
+
+void SDFLandscape::applyVoxelEdit(VoxelEdit edit) {
+    const int bx = edit.x, bz = edit.z;
+    int& by = edit.y;
+    const uint8_t mat = edit.material;
     if (by < 1 || by >= CHUNK_HEIGHT - 1) return;
 
     int cx = bx >> 4, cz = bz >> 4;
@@ -410,15 +547,17 @@ void SDFLandscape::setVoxelEdit(int bx, int by, int bz, uint8_t mat) {
         }
     }
 
-    int maxPid = 0;
-    for (const auto& p : state.primitives) maxPid = std::max(maxPid, p.id);
+    for (const auto& p : state.primitives) edit.afterPrimId = std::max(edit.afterPrimId, p.id);
 
     // Erase any prior edit at (bx,by,bz) and append at the chronological end with afterPrimId = maxPid
-    state.voxelEdits.erase(
-        std::remove_if(state.voxelEdits.begin(), state.voxelEdits.end(),
-                       [&](const VoxelEdit& v) { return v.x == bx && v.y == by && v.z == bz; }),
-        state.voxelEdits.end());
-    state.voxelEdits.push_back({bx, by, bz, mat, maxPid});
+    auto replaced = [&](const VoxelEdit& v) {
+        if (v.x != bx || v.y != by || v.z != bz) return false;
+        if (v.minedTree) edit.minedTree = v.minedTree;
+        return true;
+    };
+    state.voxelEdits.erase(std::remove_if(state.voxelEdits.begin(), state.voxelEdits.end(), replaced),
+                           state.voxelEdits.end());
+    state.voxelEdits.push_back(edit);
     ++treeEditRevision;
 
     if (c) {

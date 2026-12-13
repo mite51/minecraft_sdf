@@ -62,6 +62,28 @@ The smoke run ends after a fixed number of fully loaded frames, so total frame c
 
 In a separate single run per backend at radius 16, first presentation took 3,326.19 ms on the CPU path and 32.64 ms with CUDA jobs. The longest frames after movement were 316.84 and 45.84 ms respectively. Three CUDA frames exceeded 33.33 ms.
 
+## Prefab forest arrival
+
+Both backends use CUDA source jobs and the resident 64×64 GPU terrain mesher. The fixed-view test keeps VSync on at the default hillside camera. It records the first presented frame with one, half, and all of the final visible tree-bearing source chunks. The historical generator filled 45 such chunks and the prefab layout filled 49. Variant crown sizes also influence understory placement.
+
+| Radius 8, Release, RTX 4090 | Previous procedural trees | Prefab instances |
+|---|---:|---:|
+| First visible tree-bearing chunk | 79 ms | 29 ms |
+| Half of visible tree-bearing chunks | 1,098 ms | 121 ms |
+| All visible tree-bearing chunks | 3,682 ms | 599 ms |
+| Uncapped initial area fully ready | 1,155 ms | 295 ms |
+| Worst frame after moving, across uncapped runs | 29.1 ms | 20.8 ms |
+| Per-placement skeletons built on uncapped route | 2,285 | 0 |
+
+The first three rows are medians of two fresh processes per backend in reversed order. Timing starts after renderer setup. The prefab catalog took 0.51 s to read and upload before streaming in the VSync-on runs. The uncapped route used three runs per backend with the same three 64-block moves. Seven prefab frames across those runs exceeded 16.67 ms. Neither backend exceeded 33.33 ms on that route.
+
+```powershell
+.\build\Release\minecraft_sdf.exe --baseline --radius 8 --forest-arrival --procedural-trees
+.\build\Release\minecraft_sdf.exe --baseline --radius 8 --forest-arrival --prefab-trees
+.\build\Release\minecraft_sdf.exe --baseline --radius 8 --stream-smoke 36 --profile-trees --procedural-trees
+.\build\Release\minecraft_sdf.exe --baseline --radius 8 --stream-smoke 36 --profile-trees --prefab-trees
+```
+
 ## Standalone mesher comparison
 
 ```powershell

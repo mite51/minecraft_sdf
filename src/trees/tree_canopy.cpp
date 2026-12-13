@@ -88,6 +88,7 @@ static void meshCanopyField(int NX, int NY, int NZ, int giBase, int gjBase, int 
 
 void emitTreeCanopy(const World& world, const Chunk& chunk, const std::function<bool(float, float, float)>* skip,
                     std::vector<Vertex>& verts, std::vector<uint32_t>& idx, CanopyMeshStats* stats) {
+    if (world.trees.prefabs) return; // the forest pass owns these cells, including edited crowns
     const int x0 = chunk.cx * CHUNK_SIZE, z0 = chunk.cz * CHUNK_SIZE;
     Neighbourhood nb(world, chunk);
 

@@ -47,6 +47,9 @@ const uint32_t TERRAIN_VERT[] = {
 const uint32_t CLUMP_VERT[] = {
 #include "clump.vert.inc"
 };
+const uint32_t FOREST_VERT[] = {
+#include "forest.vert.inc"
+};
 const uint32_t TERRAIN_FRAG[] = {
 #include "terrain.frag.inc"
 };
@@ -710,7 +713,7 @@ void Renderer::createPipelines() {
 
     auto build = [&](VkShaderModule vs, VkShaderModule fs, const VkVertexInputBindingDescription& binding,
                      const std::vector<VkVertexInputAttributeDescription>& attrs, VkPrimitiveTopology topology,
-                     VkPolygonMode polygonMode, VkCullModeFlags cull, VkPipelineLayout layout, bool instanced = false) {
+                     VkPolygonMode polygonMode, VkCullModeFlags cull, VkPipelineLayout layout, uint32_t instanceStride = 0) {
         VkPipelineShaderStageCreateInfo stages[2]{};
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -722,8 +725,8 @@ void Renderer::createPipelines() {
 
         VkPipelineVertexInputStateCreateInfo vin{};
         vin.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-        VkVertexInputBindingDescription bindings[] = {binding, {1, sizeof(ClumpInstance), VK_VERTEX_INPUT_RATE_INSTANCE}};
-        vin.vertexBindingDescriptionCount = instanced ? 2 : 1;
+        VkVertexInputBindingDescription bindings[] = {binding, {1, instanceStride, VK_VERTEX_INPUT_RATE_INSTANCE}};
+        vin.vertexBindingDescriptionCount = instanceStride ? 2 : 1;
         vin.pVertexBindingDescriptions = bindings;
         vin.vertexAttributeDescriptionCount = (uint32_t)attrs.size();
         vin.pVertexAttributeDescriptions = attrs.data();
@@ -816,8 +819,15 @@ void Renderer::createPipelines() {
     ca.push_back({8, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(ClumpInstance, tint)});
     VkShaderModule cv = makeShader(CLUMP_VERT, sizeof(CLUMP_VERT));
     clumpPipeline_ = build(cv, tc, tb, ca, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL,
-                           VK_CULL_MODE_NONE, terrainLayout_, true);
+                           VK_CULL_MODE_NONE, terrainLayout_, sizeof(ClumpInstance));
     vkDestroyShaderModule(device_, cv, nullptr);
+    auto fa=ta;
+    fa.push_back({5,1,VK_FORMAT_R32G32B32A32_SFLOAT,0});
+    VkShaderModule fv=makeShader(FOREST_VERT,sizeof(FOREST_VERT));
+    forestSolid_=build(fv,tf,tb,fa,VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,VK_POLYGON_MODE_FILL,VK_CULL_MODE_BACK_BIT,terrainLayout_,16);
+    forestCards_=build(fv,tc,tb,fa,VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,VK_POLYGON_MODE_FILL,VK_CULL_MODE_NONE,terrainLayout_,16);
+    if(hasFillModeNonSolid_) forestWire_=build(fv,tf,tb,fa,VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,VK_POLYGON_MODE_LINE,VK_CULL_MODE_BACK_BIT,terrainLayout_,16);
+    vkDestroyShaderModule(device_,fv,nullptr);
 
     VkVertexInputBindingDescription lb{0, sizeof(LineVertex), VK_VERTEX_INPUT_RATE_VERTEX};
     std::vector<VkVertexInputAttributeDescription> la = {
@@ -1166,11 +1176,15 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
     vkResetFences(device_, 1, &inFlight_[frame_]);
 
     // This frame's fence has signalled, so its instance buffer can be reused or grown.
-    if (params.clumps && uploadedClumps_[frame_] != params.clumpRevision) {
-        uploadedClumps_[frame_] = params.clumpRevision;
+    const bool forest=params.forest!=nullptr;
+    const uint64_t revision=forest ? params.forest->revision : params.clumpRevision;
+    if ((forest || params.clumps) && (uploadedClumps_[frame_] != revision || uploadedForest_[frame_]!=forest)) {
+        uploadedClumps_[frame_] = revision;
+        uploadedForest_[frame_]=forest;
         ++clumpUploads;
         size_t count = 0;
-        for (const auto& batch : *params.clumps) count += batch.instances.size();
+        if(forest) count=params.forest->transforms.size();
+        else for (const auto& batch : *params.clumps) count += batch.instances.size();
         if (count > clumpCapacity_[frame_]) {
             if (clumpMapped_[frame_]) vkUnmapMemory(device_, clumpMemory_[frame_]);
             vkDestroyBuffer(device_, clumpBuffers_[frame_], nullptr);
@@ -1182,7 +1196,9 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
             check(vkMapMemory(device_, clumpMemory_[frame_], 0, VK_WHOLE_SIZE, 0, &clumpMapped_[frame_]), "map foliage instances");
         }
         auto* dst = static_cast<ClumpInstance*>(clumpMapped_[frame_]);
-        for (const auto& batch : *params.clumps) {
+        if(forest) {
+            if(count) std::memcpy(dst,params.forest->transforms.data(),count*sizeof(std::array<float,4>));
+        } else for (const auto& batch : *params.clumps) {
             if (batch.instances.empty()) continue;
             std::memcpy(dst, batch.instances.data(), batch.instances.size() * sizeof(ClumpInstance));
             dst += batch.instances.size();
@@ -1257,20 +1273,38 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
     const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     vkCmdPushConstants(cmd, terrainLayout_, stages, 0, sizeof(push), &push);
     for (const DrawItem& item : items) {
-        float offset[4] = {item.offset.x, item.offset.y, item.offset.z, 0.0f};
+        float offset[4] = {item.offset.x, item.offset.y, item.offset.z, float(item.quarterTurns)};
         vkCmdPushConstants(cmd, terrainLayout_, stages, offsetof(TerrainPush, chunkOffset), sizeof(offset), offset);
         VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &item.mesh->buffer, &zero);
         vkCmdBindIndexBuffer(cmd, item.mesh->buffer, item.mesh->indexOffset, VK_INDEX_TYPE_UINT32);
         if (item.mesh->indexCount) vkCmdDrawIndexed(cmd, item.mesh->indexCount, 1, 0, 0, 0);
     }
+    auto drawForest = [&](bool cards) {
+        if (!forest || params.forest->draws.empty()) return;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          wire    ? forestWire_
+                          : cards ? forestCards_
+                                  : forestSolid_);
+        for (const auto& batch : params.forest->draws) {
+            const auto& mesh = *batch.mesh;
+            uint32_t n = cards ? mesh.cutoutIndexCount : mesh.indexCount;
+            if (!n) continue;
+            VkBuffer buffers[] = {mesh.buffer, clumpBuffers_[frame_]};
+            VkDeviceSize offsets[] = {0, 0};
+            vkCmdBindVertexBuffers(cmd, 0, 2, buffers, offsets);
+            vkCmdBindIndexBuffer(cmd, mesh.buffer, mesh.indexOffset, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, n, batch.count, cards ? mesh.indexCount : 0, 0, batch.first);
+        }
+    };
+    drawForest(false);
     if (timedFrame_[frame_]) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, foliageQueries_, query + 1);
     // Leaf cards: same push constants, double-sided with alpha test. The
     // wireframe view keeps them in the wireframe pipeline.
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wire ? wireframePipeline_ : cutoutPipeline_);
     for (const DrawItem& item : items) {
         if (!params.drawLeafCards || !item.mesh->cutoutIndexCount) continue;
-        float offset[4] = {item.offset.x, item.offset.y, item.offset.z, 0.0f};
+        float offset[4] = {item.offset.x, item.offset.y, item.offset.z, float(item.quarterTurns)};
         vkCmdPushConstants(cmd, terrainLayout_, stages, offsetof(TerrainPush, chunkOffset), sizeof(offset), offset);
         VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &item.mesh->buffer, &zero);
@@ -1298,6 +1332,7 @@ void Renderer::drawFrame(const FrameParams& params, const std::vector<DrawItem>&
             firstInstance += count;
         }
     }
+    if(params.drawLeafCards) drawForest(true);
     if (timedFrame_[frame_]) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, foliageQueries_, query + 2);
     // Block outline (world space) and crosshair (screen space).
     if (worldCount + hudCount > 0) {
@@ -1420,6 +1455,9 @@ void Renderer::shutdown() {
     }
     vkDestroyPipeline(device_, terrainPipeline_, nullptr);
     vkDestroyPipeline(device_, clumpPipeline_, nullptr);
+    vkDestroyPipeline(device_,forestSolid_,nullptr);
+    vkDestroyPipeline(device_,forestCards_,nullptr);
+    vkDestroyPipeline(device_,forestWire_,nullptr);
     vkDestroyPipeline(device_, cutoutPipeline_, nullptr);
     if (wireframePipeline_) vkDestroyPipeline(device_, wireframePipeline_, nullptr);
     vkDestroyPipeline(device_, linePipeline_, nullptr);

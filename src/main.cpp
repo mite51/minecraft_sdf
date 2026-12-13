@@ -19,6 +19,7 @@
 #include "sdf_editor.h"
 #include "sdf_palette.h"
 #include "trees/tree_lab.h"
+#include "trees/forest_renderer.h"
 #include "trees/tree_mesher.h"
 #include "trees/clump_batch_cache.h"
 #include "sdf_scenes.h"
@@ -37,8 +38,11 @@ struct App {
     Renderer renderer;
     SDFEditor editor;
     TreeLab treeLab;
+    std::unique_ptr<TreePrefabs::Library> catalog;
+    ForestRenderer forest;
     World& world = editor.land.terrain;
     bool gpuTerrain = true;
+    bool forestArrival = false;
     bool gpuSources = true;
     std::unique_ptr<SourceJobs> sourceJobs;
     std::unique_ptr<GpuTerrain> terrainGpu;
@@ -388,10 +392,13 @@ void printControls() {
 } // namespace
 
 int main(int argc, char** argv) {
+    const auto launchTime = std::chrono::steady_clock::now();
     App app;
     const float floorHeight = std::floor(terrainHeight(16.0f, -300.0f));
     lookFrom(app, hillsideView(floorHeight));
     bool customFile = false;
+    TreeLayout requestedLayout=TreeLayout::Unspecified;
+    double forestSetupMs=0;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -425,15 +432,41 @@ int main(int argc, char** argv) {
         } else if (arg == "--tree-lod" && i + 1 < argc && std::string(argv[i+1]) == "clumps") {
             // Existing prototype-layout saves must regenerate the same tree voxels.
             ++i;
-            app.world.trees.useCanopyPrototypes = true;
+            requestedLayout=TreeLayout::CanopyPrototypes;
         } else if (arg == "--profile-trees") {
             app.profileTrees = true;
+        } else if (arg == "--forest-arrival") {
+            app.forestArrival=true;
+            if(!app.smokeFrames) app.smokeFrames=2;
         } else if (arg == "--no-leaf-cards") {
             app.drawLeafCards = false;
         } else if (arg == "--baseline") {
             app.baseline = true;
         } else if (arg == "--legacy-trees") {
-            app.world.settings.legacyTrees = true;
+            requestedLayout=TreeLayout::BlockTrees;
+        } else if (arg == "--procedural-trees" || arg=="--prefab-trees") {
+            requestedLayout=arg=="--prefab-trees" ? TreeLayout::PrefabsV1 : TreeLayout::Procedural;
+        } else if (arg == "--prefab-lab") {
+            app.treeLab.open = app.treeLab.prefabs.open = true;
+        } else if (arg == "--prefab-view" && i+1<argc) {
+            app.treeLab.open = app.treeLab.prefabs.open = true;
+            if (!app.treeLab.prefabs.setView(argv[++i])) {
+                std::fputs("Prefab view must be near, far, cells or skeleton\n",stderr);
+                return 1;
+            }
+        } else if (arg == "--prefab-rotation" && i+1<argc) {
+            app.treeLab.open = app.treeLab.prefabs.open = true;
+            if (!app.treeLab.prefabs.setRotation(argv[++i])) {
+                std::fputs("Prefab rotation must be 0, 90, 180 or 270 degrees\n",stderr);
+                return 1;
+            }
+        } else if (arg == "--prefab-recipe" && i+1<argc) {
+            app.treeLab.open = app.treeLab.prefabs.open = true;
+            app.treeLab.prefabs.openRecipe(argv[++i]);
+            if (!app.treeLab.prefabs.lastError().empty()) {
+                std::fprintf(stderr,"%s\n",app.treeLab.prefabs.lastError().c_str());
+                return 1;
+            }
         } else if (arg == "--treelab") {
             app.treeLab.open = true;
             app.treeLab.lineup = TreeLab::AllSpecies;
@@ -448,7 +481,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--materials" && i + 1 < argc) {
             app.materialMode = MaterialMode(std::clamp(std::atoi(argv[++i]), 0, (int)MaterialMode::Count - 1));
         } else {
-            std::puts("Options: --gpu-sources | --cpu-sources --tree-lod clumps --profile-trees --no-leaf-cards --fog-distance 0.5-4 --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames --treelab --legacy-trees --screenshot file.png --materials 0-4");
+            std::puts("Options: --gpu-sources | --cpu-sources --prefab-trees | --procedural-trees | --legacy-trees | --tree-lod clumps --profile-trees --forest-arrival --no-leaf-cards --fog-distance 0.5-4 --cpu-terrain | --gpu-terrain (default), --world file --tower --baseline --benchmark --radius chunks --pos x y z --yaw deg --pitch deg --smoke frames --stream-smoke frames --treelab --prefab-lab --prefab-recipe file --prefab-view near|far|cells|skeleton --prefab-rotation 0|90|180|270 --screenshot file.png --materials 0-4");
             return 1;
         }
     }
@@ -457,14 +490,40 @@ int main(int argc, char** argv) {
         app.editor.file = assetDirectory().parent_path() / "world.sdf";
 
     SDFState initial;
+    bool loadedSave=false;
     if (!app.baseline && !app.benchmark && std::filesystem::exists(app.editor.file)) {
         if (!loadSDFState(initial, app.editor.file)) {
             std::fprintf(stderr, "Unable to read %s; starting showcase scene.\n", app.editor.file.string().c_str());
             initial = createShowcaseScene(floorHeight);
-        }
+        } else loadedSave=true;
     } else if (!app.baseline) {
         initial = createShowcaseScene(floorHeight);
     }
+    auto layout = requestedLayout == TreeLayout::Unspecified ? initial.treeLayout : requestedLayout;
+    if (layout == TreeLayout::Unspecified) layout = TreeLayout::PrefabsV1;
+    app.world.settings.legacyTrees = layout == TreeLayout::BlockTrees;
+    app.world.trees.useCanopyPrototypes = layout == TreeLayout::CanopyPrototypes;
+    if (layout == TreeLayout::PrefabsV1) {
+        try {
+            auto start = std::chrono::steady_clock::now();
+            app.catalog = std::make_unique<TreePrefabs::Library>();
+            TreePrefabs::loadLibrary(*app.catalog, TREE_PREFAB_DIR);
+            app.world.trees.prefabs = app.catalog.get();
+            if (loadedSave && initial.treeLayout == TreeLayout::Unspecified &&
+                requestedLayout == TreeLayout::Unspecified && app.editor.land.legacyEditsTouchTrees(initial)) {
+                layout = TreeLayout::Procedural;
+                app.world.trees.prefabs = nullptr;
+                app.catalog.reset();
+                std::puts("Keeping the historical tree layout for an edited tree in this save.");
+            }
+            forestSetupMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "Cannot load forest prefab library: %s\n", ex.what());
+            return 1;
+        }
+    }
+    initial.treeLayout = layout;
+    app.editor.requestedTreeLayout = requestedLayout;
     app.editor.land.setState(std::move(initial));
 
     SDFPrimitive benchCutter{};
@@ -532,17 +591,27 @@ int main(int argc, char** argv) {
         buildOffsets(app);
         setMouseCapture(app, !app.smokeFrames && !app.treeLab.open);
         printControls();
-        createClumpMeshes(app);
+        if (app.catalog) {
+            auto start = std::chrono::steady_clock::now();
+            app.forest.upload(app.renderer, *app.catalog);
+            forestSetupMs +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        } else
+            createClumpMeshes(app);
         double lastTime = glfwGetTime(), titleTime = 0;
         int frames = 0, measured = 0;
         double measuredSeconds = 0;
+        bool reportedPrefabFrame = false;
         bool inspectorOpen = false, warmed = false;
         std::array<std::vector<double>, 11> profileSamples;
         uint64_t settledRebuilds = 0, settledUploads = 0;
         double previousProfileStart = 0;
         const double streamBegin = glfwGetTime();
         double lastPresent = streamBegin, firstTileMs = -1, movementMaxMs = 0;
+        double firstTreeMs=-1, settledForestMs=-1;
+        const double setupFromLaunch=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-launchTime).count();
         std::vector<double> intervals;
+        std::vector<std::pair<double,unsigned>> arrivals;
         std::vector<double> editTimes;
         std::vector<DrawItem> items;
         std::vector<LineVertex> worldLines, hudLines;
@@ -633,7 +702,8 @@ int main(int argc, char** argv) {
                     e.notice = e.restore() ? "Loaded world.sdf" : "Load failed";
             }
 
-            if (!e.dragging && app.mouseCaptured) {
+            const bool isolatedPrefab = app.treeLab.open && app.treeLab.prefabs.open && app.treeLab.prefabs.isolate;
+            if (!e.dragging && app.mouseCaptured && !isolatedPrefab) {
                 if (keyPressedOnce(app, GLFW_KEY_TAB)) {
                     e.mode = SDFEditor::Mode(((int)e.mode + 1) % 3);
                     e.selected = 0;
@@ -666,8 +736,12 @@ int main(int argc, char** argv) {
                 }
             }
 
-            SDFPick hit = e.land.pick(app.camPos, fwd, 45.0f, e.mode == SDFEditor::Build, bool(app.sourceJobs));
-            int hover = e.hoverHandle(app.camPos, fwd);
+            SDFPick hit{};
+            int hover = -1;
+            if (!isolatedPrefab) {
+                hit = e.land.pick(app.camPos, fwd, 45.0f, e.mode == SDFEditor::Build, bool(app.sourceJobs));
+                hover = e.hoverHandle(app.camPos, fwd);
+            }
 
             if (app.treeLab.open) {
                 bool placeKey = !imguiWantsKeyboard && keyPressedOnce(app, GLFW_KEY_P);
@@ -681,7 +755,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            if (app.mouseCaptured) {
+            if (app.mouseCaptured && !isolatedPrefab) {
                 if (app.leftPressed || (e.mode == SDFEditor::Mine &&
                                         glfwGetMouseButton(app.window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS &&
                                         now >= app.nextMineTime)) {
@@ -727,7 +801,7 @@ int main(int argc, char** argv) {
             auto oldRevision = app.clumpCache.revision;
             auto oldUploads = app.renderer.clumpUploads;
             double streamStart = profileTime();
-            bool loaded = streamChunks(app);
+            bool loaded = isolatedPrefab || streamChunks(app);
             double visibilityStart = profileTime();
             warmed |= loaded;
             FrameParams fp;
@@ -744,7 +818,11 @@ int main(int argc, char** argv) {
             fp.wireframe = app.wireframe;
             fp.materialMode = app.materialMode;
 
-            bool showClumps = app.drawLeafCards && !app.wireframe;
+            bool showForest=app.catalog && !isolatedPrefab;
+            bool showClumps = !app.catalog && app.drawLeafCards && !app.wireframe && !isolatedPrefab;
+            bool visibleTree=false;
+            unsigned treeChunks=0;
+            if(showForest) app.forest.beginFrame();
             if (showClumps) fp.clumps = &app.clumpBatches;
             items.clear();
             Frustum frustum = makeFrustum(fp.viewProj);
@@ -752,37 +830,56 @@ int main(int argc, char** argv) {
             const int cameraChunkZ = floorToInt(app.camPos.z) >> 4;
             for (auto& kv : app.world.chunks) {
                 Chunk& c = *kv.second;
-                if (!c.mesh) continue;
+                if (!c.mesh && !(showForest && c.terrainResident && !c.prefabTrees.empty())) continue;
                 const int dx = c.cx - cameraChunkX, dz = c.cz - cameraChunkZ;
                 if (dx * dx + dz * dz > app.renderRadius * app.renderRadius) continue;
                 Vec3 mn((float)(c.cx * CHUNK_SIZE), 0, (float)(c.cz * CHUNK_SIZE));
                 Vec3 mx2 = mn + Vec3((float)CHUNK_SIZE, (float)CHUNK_HEIGHT, (float)CHUNK_SIZE);
                 if (boxVisible(frustum, mn, mx2)) {
-                    items.push_back({c.mesh, mn});
+                    if(c.mesh) items.push_back({c.mesh, mn});
+                    if(c.mesh && !c.treeKeys.empty()) visibleTree=true;
+                    if((c.mesh && !c.treeKeys.empty()) || (showForest && !c.prefabTrees.empty())) ++treeChunks;
+                    if (showForest)
+                        for (const auto& k : c.prefabTrees) {
+                            auto box = TreePrefabs::bounds(k, (*app.catalog)[TreePrefabs::slot(k)].skeleton);
+                            if (boxVisible(frustum, box.lo - Vec3(1, 1, 1), box.hi + Vec3(1, 1, 1)))
+                                app.forest.place(app.renderer, e.land, k, app.camPos, items);
+                        }
                 }
             }
             const size_t itemsBeforeTerrain = items.size();
+            if(showForest) {
+                fp.forest=&app.forest.finish(app.renderer);
+                visibleTree|=!fp.forest->draws.empty();
+            }
             if(app.terrainGpu)for(auto tile:app.terrainGpu->tiles()) {
                 if(!tile.mesh)continue;
                 Vec3 mn{float(tile.x*64),0,float(tile.z*64)};
                 if(boxVisible(frustum,mn,mn+Vec3(64,float(CHUNK_HEIGHT),64)))items.push_back({tile.mesh,mn});
             }
-            const auto& drawItems = showClumps ? app.clumpCache.update(app.camPos, e.land, items,
-                                                   app.clumpBatches) : items;
-            fp.clumpRevision = app.clumpCache.revision;
-
+            const bool visibleTerrain = !isolatedPrefab && items.size() > itemsBeforeTerrain;
+            if (isolatedPrefab) items.clear();
             double overlayStart = profileTime();
             worldLines.clear();
             hudLines.clear();
-            e.buildOverlayLines(hit, app.camPos, fwd, hover, worldLines);
-            if (app.treeLab.open) {
+            if (!isolatedPrefab) e.buildOverlayLines(hit, app.camPos, fwd, hover, worldLines);
+            if (app.treeLab.open && app.treeLab.prefabs.open) {
+                app.treeLab.prefabs.append(app.renderer, app.treeLab.anchor, app.treeLab.lineupDir,
+                                           app.camPos, fwd, items, worldLines);
+            } else if (app.treeLab.open) {
                 app.treeLab.rebuild();
                 app.treeLab.updateWorld(app.camPos, hit.hit, hit.position, app.world.trees, app.world.settings.allowRaise);
                 app.treeLab.buildLines(worldLines, app.world.trees);
             }
-            const float ch = 0.022f;
-            addLine(hudLines, Vec3(-ch, 0, 0), Vec3(ch, 0, 0), 1, 1, 1);
-            addLine(hudLines, Vec3(0, -ch, 0), Vec3(0, ch, 0), 1, 1, 1);
+            const auto& drawItems = showClumps ? app.clumpCache.update(app.camPos, e.land, items,
+                                                   app.clumpBatches) : items;
+            fp.clumpRevision = app.clumpCache.revision;
+
+            if (!isolatedPrefab) {
+                const float ch = 0.022f;
+                addLine(hudLines, Vec3(-ch, 0, 0), Vec3(ch, 0, 0), 1, 1, 1);
+                addLine(hudLines, Vec3(0, -ch, 0), Vec3(0, ch, 0), 1, 1, 1);
+            }
 
             if (app.mouseCaptured) inspectorOpen = false;
             app.computeChunkMetrics = inspectorOpen;
@@ -796,7 +893,11 @@ int main(int argc, char** argv) {
             pCtx.generationDistance = &app.renderRadius;
             pCtx.memoryUsage = app.memoryUsage;
             pCtx.loadedChunks = (int)app.world.chunks.size();
-            PaletteAction pAct = drawSDFPalette(e, inspectorOpen, app.mouseCaptured || app.smokeFrames, hover, pCtx);
+            pCtx.forest=fp.forest;
+            pCtx.hit = hit;
+            PaletteAction pAct = PaletteAction::None;
+            if (!isolatedPrefab || inspectorOpen)
+                pAct = drawSDFPalette(e, inspectorOpen, app.mouseCaptured || app.smokeFrames, hover, pCtx);
             if (app.renderRadius != previousRadius) {
                 buildOffsets(app);
                 warmed = false;
@@ -815,14 +916,38 @@ int main(int argc, char** argv) {
             ImGui::Render();
             double drawStart = profileTime();
             app.renderer.drawFrame(fp, drawItems, worldLines, hudLines);
+            if (app.forestArrival && settledForestMs < 0) {
+                double ms = 1000 * (glfwGetTime() - streamBegin);
+                arrivals.emplace_back(ms, treeChunks);
+                if (loaded) {
+                    settledForestMs = ms;
+                    auto arrival = [&](unsigned target) {
+                        for (auto [t, n] : arrivals)
+                            if (n >= target) return t;
+                        return -1.;
+                    };
+                    std::printf("Visible forest: chunks=%u first_ms=%.2f half_ms=%.2f all_ms=%.2f ready_ms=%.2f "
+                                "catalog_setup_ms=%.2f\n",
+                                treeChunks, arrival(1), arrival((treeChunks + 1) / 2), arrival(treeChunks), ms,
+                                forestSetupMs);
+                }
+            }
+            if (app.smokeFrames && isolatedPrefab && !reportedPrefabFrame && (!items.empty() || !worldLines.empty())) {
+                const auto elapsed = std::chrono::steady_clock::now() - launchTime;
+                std::printf("First prefab frame from launch: %.2f ms\n",
+                            std::chrono::duration<double, std::milli>(elapsed).count());
+                reportedPrefabFrame = true;
+            }
             if (app.profileTrees && app.streamSmoke) {
                 const double nowPresented = glfwGetTime();
                 const double ms = (nowPresented - lastPresent) * 1000;
                 lastPresent = nowPresented;
                 intervals.push_back(ms);
                 if (app.lastSmokeStep >= 0) movementMaxMs = std::max(movementMaxMs, ms);
-                if (firstTileMs < 0 && items.size() > itemsBeforeTerrain)
+                if (firstTileMs < 0 && visibleTerrain)
                     firstTileMs = (nowPresented - streamBegin) * 1000;
+                if(firstTreeMs<0 && visibleTree) firstTreeMs=(nowPresented-streamBegin)*1000;
+                if(settledForestMs<0 && loaded) settledForestMs=(nowPresented-streamBegin)*1000;
             }
             if (app.profileTrees && loaded && measured >= 24 && measured < app.smokeFrames) {
                 settledRebuilds += app.clumpCache.revision - oldRevision;
@@ -859,10 +984,13 @@ int main(int argc, char** argv) {
                 if (measured == app.smokeFrames && !app.screenshotPath.empty())
                     app.renderer.requestScreenshot(app.screenshotPath); // drawn by the final frame
                 if (measured > app.smokeFrames) {
+                    if (app.treeLab.open && app.treeLab.prefabs.open) app.treeLab.prefabs.printStats();
                     std::printf("MineCraftSDF smoke: %d steady frames, %.2f ms/frame, %d SDF chunks active (last CUDA build %.2f ms, %d tris).\n",
                                 measured - 1, 1000.0 * measuredSeconds / (measured - 1),
                                 e.land.totalSDFChunks(), e.land.lastSdfBuildMs(), e.land.lastSdfTris());
                     if (!intervals.empty()) {
+                        std::printf("Forest arrival: layout=%d first_tree_ms=%.2f settled_ms=%.2f first_from_launch_ms=%.2f catalog_setup_ms=%.2f skeleton_builds=%zu\n",
+                            int(layout),firstTreeMs,settledForestMs,setupFromLaunch+firstTreeMs,forestSetupMs,app.world.trees.builds());
                         std::sort(intervals.begin(), intervals.end());
                         auto over = [&](double ms) { return size_t(intervals.end() - std::upper_bound(intervals.begin(), intervals.end(), ms)); };
                         std::printf("Source profile: backend=%s first_ms=%.2f frames=%zu p99_ms=%.2f max_ms=%.2f move_max_ms=%.2f over16=%zu over33=%zu\n",
@@ -891,6 +1019,7 @@ int main(int argc, char** argv) {
                             std::printf("Instanced %zu trees, %zu full and %zu sparse clumps (%zu tris).\n",
                                         app.clumpCache.visibleTrees, nearCount, farCount, instanceTris);
                         }
+                        if(fp.forest) for(const auto& b:fp.forest->draws) cards+=size_t(b.count)*b.mesh->cutoutIndexCount/3;
                         std::printf("Card tris %zu, chunk builds %u.\n", app.drawLeafCards ? cards : 0, app.remeshes);
                     }
                     if (!profileSamples[0].empty()) {
@@ -914,6 +1043,14 @@ int main(int argc, char** argv) {
                                 drawCalls += item.selectCards ? item.visibleCards.size() : 1;
                         }
                         if (showClumps) for (const auto& batch : app.clumpBatches) drawCalls += batch.visible.size();
+                        if(fp.forest) {
+                            for(const auto& b:fp.forest->draws) {
+                                drawCalls+=b.mesh->indexCount!=0;
+                                drawCalls+=app.drawLeafCards && b.mesh->cutoutIndexCount!=0;
+                            }
+                            std::printf("Forest instances: %zu in %zu variant/LOD batches\n",
+                                        fp.forest->transforms.size(),fp.forest->draws.size());
+                        }
                         std::printf("Terrain and foliage draws: %zu\n", drawCalls);
                     }
                     if (!editTimes.empty()) {
@@ -934,6 +1071,8 @@ int main(int argc, char** argv) {
         exitCode = 1;
     }
 
+    app.treeLab.prefabs.release(app.renderer);
+    app.forest.release(app.renderer);
     app.sourceJobs.reset();
     releaseWorld(app);
     app.renderer.shutdown();

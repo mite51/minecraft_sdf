@@ -218,7 +218,7 @@ void placeTrees(int x0, int z0, int x1, int z1, bool allowRaise, TreeCache& cach
             if (c.x < x0 - mm || c.x >= x1 + mm || c.z < z0 - mm || c.z >= z1 + mm) continue;
             if (!treeSurvives(gx, gz, c, allowRaise)) continue;
             TreeKey key{c.species, c.seed, c.x, c.groundY, c.z, c.age};
-            const TreeSkeleton& t = cache.get(key);
+            const TreeSkeleton& t = cache.placementShape(key);
             float crown = 0.5f * std::min(t.boundsMax.x - t.boundsMin.x, t.boundsMax.z - t.boundsMin.z);
             trees.push_back({c, crown});
             if (c.x >= x0 && c.x < x1 && c.z >= z0 && c.z < z1) out.push_back({key});
@@ -242,7 +242,7 @@ void placeTrees(int x0, int z0, int x1, int z1, bool allowRaise, TreeCache& cach
             }
             if (blocked || !underSurvives(ux, uz, c, allowRaise)) continue;
             TreeKey key{c.species, c.seed, c.x, c.groundY, c.z, c.age};
-            const TreeSkeleton& t = cache.get(key);
+            const TreeSkeleton& t = cache.placementShape(key);
             float crown = 0.5f * std::min(t.boundsMax.x - t.boundsMin.x, t.boundsMax.z - t.boundsMin.z);
             trees.push_back({c, crown});
             if (c.x >= x0 && c.x < x1 && c.z >= z0 && c.z < z1) out.push_back({key});

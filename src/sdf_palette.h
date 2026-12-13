@@ -6,6 +6,7 @@
 #include "renderer.h"
 #include "sdf_editor.h"
 #include "memory_usage.h"
+#include "trees/forest_library.h"
 
 #include <cmath>
 #include <filesystem>
@@ -41,7 +42,58 @@ struct PaletteContext {
     int*         generationDistance = nullptr;
     MemoryUsage  memoryUsage;
     int          loadedChunks = 0;
+    const ForestFrame* forest = nullptr;
+    SDFPick hit{};
 };
+
+inline void drawTreeInspector(const SDFLandscape& land, const SDFPick& hit) {
+    if (!ImGui::CollapsingHeader("Tree instance", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    const auto key = land.pointedTree(hit);
+    if (!key) {
+        if (hit.hit && isTreeBlock(hit.material) && !land.terrain.trees.prefabs)
+            ImGui::TextDisabled("This tree uses the historical procedural layout.");
+        else ImGui::TextDisabled("Aim the crosshair at tree wood or leaves.");
+        return;
+    }
+    const auto& recipe = (*land.terrain.trees.prefabs)[TreePrefabs::slot(*key)].recipe;
+    ImGui::Text("Prefab   %s", treeSpecies(recipe.species).name);
+    ImGui::Text("Variant   %s #%u   (recipe seed %u)", treeAgeName(recipe.age),
+                1u + key->seed % TreePrefabs::variations, recipe.seed);
+    ImGui::Text("Root   (%d, %d, %d)   |   Rotation   %d deg", key->x, key->y, key->z, TreePrefabs::turns(*key) * 90);
+    ImGui::Text("Target   %s at (%d, %d, %d)", blockInfo(hit.material).name, hit.cellX, hit.cellY, hit.cellZ);
+    const auto local = TreePrefabs::localCell(*key, hit.cellX, hit.cellY, hit.cellZ);
+    ImGui::TextDisabled("Prefab-local cell   (%d, %d, %d)", local.x, local.y, local.z);
+
+    static std::optional<TreeKey> previous;
+    static uint64_t revision = 0;
+    static std::vector<VoxelEdit> blocks;
+    if (!previous || !(*previous == *key) || revision != land.treeEditRevision) {
+        blocks = land.state.minedBlocksFor(*key);
+        previous = key;
+        revision = land.treeEditRevision;
+    }
+    ImGui::Text("Mined blocks   %zu", blocks.size());
+    if (blocks.empty()) return;
+    ImGui::SameLine();
+    ImGui::TextDisabled("(world coordinates)");
+    const float height = ImGui::GetTextLineHeightWithSpacing() * std::min<size_t>(blocks.size(), 5) + 4;
+    ImGui::BeginChild("Mined tree blocks", ImVec2(0, height));
+    ImGuiListClipper clipper;
+    clipper.Begin(int(blocks.size()));
+    while (clipper.Step()) {
+        for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+            const auto& v = blocks[i];
+            ImGui::Text("%s   (%d, %d, %d)%s", blockInfo(v.minedTree->material).name,
+                        v.x, v.y, v.z, v.minedTree->inferred ? "   (inferred)" : "");
+            if (ImGui::IsItemHovered()) {
+                const auto cell = TreePrefabs::localCell(*key, v.x, v.y, v.z);
+                ImGui::SetTooltip("Prefab-local cell   (%d, %d, %d)%s", cell.x, cell.y, cell.z,
+                                  v.minedTree->inferred ? "\nReconstructed from an older save's air edit." : "");
+            }
+        }
+    }
+    ImGui::EndChild();
+}
 
 inline PaletteAction drawSDFPalette(SDFEditor& e, bool expanded, bool captured, int hoverIdx,
                                     const PaletteContext& ctx) {
@@ -84,6 +136,7 @@ inline PaletteAction drawSDFPalette(SDFEditor& e, bool expanded, bool captured, 
     }
 
     if (expanded) {
+        drawTreeInspector(e.land, ctx.hit);
         ImGui::Separator();
         ImGui::TextDisabled("GPU: %s  |  FPS: %.1f", ctx.gpuName, ctx.fps);
         if (ctx.memoryUsage.available) {
@@ -95,6 +148,8 @@ inline PaletteAction drawSDFPalette(SDFEditor& e, bool expanded, bool captured, 
             ImGui::TextDisabled("RAM: unavailable");
         }
         ImGui::TextDisabled("Loaded chunks: %d", ctx.loadedChunks);
+        if(ctx.forest)
+            ImGui::Text("Forest: %zu shared tree instances in %zu batches",ctx.forest->transforms.size(),ctx.forest->draws.size());
 
         if (ctx.materialMode) {
             int sm = (int)(*ctx.materialMode);

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.3 (unreleased)
+
+- Aim at a world tree and press **1** to inspect its prefab, catalog variant and mined blocks. Prefab saves retain which instance each mined block belonged to.
+- New forests place all tree species and bushes from 115 baked variants. The CPU selects placements, CUDA stamps their occupied cells, and Vulkan draws intact trees in batches as soon as their terrain is ready. Tree Lab on **2** previews the same catalog. Mining and SDF cuts give affected trees individual meshes.
+- Saves now record the tree layout. Older saves with voxel edits on generated trees retain the historical layout by default.
+- On the RTX 4090 radius-8 hillside, all visible tree-bearing chunks arrived in 0.60 s with VSync on, down from 3.68 s. The prefab catalog added about half a second to setup before streaming. [Benchmark details](benchmarks/README.md#prefab-forest-arrival)
+
 ## 0.0.2
 
 ### Changed

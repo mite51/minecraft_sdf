@@ -108,7 +108,11 @@ public:
         }
         bool sameView = filtered.size() == visible.size() &&
             std::equal(filtered.begin(), filtered.end(), visible.begin(),
-                       [](const DrawItem& a, const DrawItem& b) { return a.mesh == b.mesh; });
+                       [](const DrawItem& a, const DrawItem& b) {
+                           return a.mesh == b.mesh && a.offset.x == b.offset.x &&
+                                  a.offset.y == b.offset.y && a.offset.z == b.offset.z &&
+                                  a.quarterTurns == b.quarterTurns;
+                       });
         if (!repack && !changedChunks && sameView) return filtered;
 
         changedChunks = false;

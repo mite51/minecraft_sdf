@@ -53,6 +53,11 @@ add_custom_command(
     COMMENT "Compiling shader terrain.frag (CUTOUT)"
     VERBATIM)
 list(APPEND SHADER_OUTPUTS "${cutout_out}")
+set(forest_vert "${SHADER_OUT_DIR}/forest.vert.inc")
+add_custom_command(OUTPUT "${forest_vert}"
+    COMMAND "${GLSLC_EXECUTABLE}" -O -mfmt=num -DFOREST_INSTANCE "${CMAKE_SOURCE_DIR}/shaders/terrain.vert" -o "${forest_vert}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/shaders/terrain.vert" VERBATIM)
+list(APPEND SHADER_OUTPUTS "${forest_vert}")
 add_custom_target(shaders DEPENDS ${SHADER_OUTPUTS})
 
 # ---- CUDA Adaptive SDF Engine Static Library ---------------------------------
@@ -105,6 +110,36 @@ set(TREE_SOURCES
     src/trees/tree_canopy.cpp
 )
 
+# Local prefab bakes are generated beside the build, independently of world streaming.
+add_library(tree_prefab STATIC src/trees/tree_prefab.cpp src/trees/tree_prefab_io.cpp src/world.cpp ${TREE_SOURCES})
+target_include_directories(tree_prefab PUBLIC src)
+target_compile_definitions(tree_prefab PRIVATE NOMINMAX)
+add_executable(TreePrefabBake tools/tree_prefab_bake.cpp)
+target_link_libraries(TreePrefabBake PRIVATE tree_prefab)
+target_compile_definitions(TreePrefabBake PRIVATE NOMINMAX)
+set(TREE_PREFAB_DIR "${CMAKE_CURRENT_BINARY_DIR}/tree-prefabs/$<CONFIG>")
+add_custom_command(OUTPUT "${TREE_PREFAB_DIR}/library.stamp"
+    COMMAND TreePrefabBake --library "${TREE_PREFAB_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E touch "${TREE_PREFAB_DIR}/library.stamp"
+    DEPENDS TreePrefabBake VERBATIM)
+add_custom_target(tree_prefab_library DEPENDS "${TREE_PREFAB_DIR}/library.stamp")
+if(BUILD_TESTING)
+    add_executable(TreePrefabGpuCheck tests/tree_prefab_gpu.cu)
+    target_link_libraries(TreePrefabGpuCheck PRIVATE tree_prefab CUDA::cudart_static)
+    target_compile_definitions(TreePrefabGpuCheck PRIVATE NOMINMAX)
+    target_compile_options(TreePrefabGpuCheck PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --extended-lambda --fmad=false>)
+    set_target_properties(TreePrefabGpuCheck PROPERTIES CUDA_ARCHITECTURES "89" CUDA_RUNTIME_LIBRARY Static)
+    add_dependencies(TreePrefabGpuCheck tree_prefab_library)
+    add_test(NAME TreePrefabCudaParity COMMAND TreePrefabGpuCheck "${TREE_PREFAB_DIR}")
+    add_test(NAME TreePrefabLibrary COMMAND TreePrefabBake --verify "${TREE_PREFAB_DIR}")
+    add_test(NAME TreePrefabRecipe COMMAND ${CMAKE_COMMAND}
+        "-DTOOL=$<TARGET_FILE:TreePrefabBake>"
+        "-DRECIPE=${CMAKE_SOURCE_DIR}/assets/prefabs/adult-oak.tree"
+        "-DCATALOG=${TREE_PREFAB_DIR}"
+        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/recipe-test/$<CONFIG>"
+        -P "${CMAKE_SOURCE_DIR}/tests/tree_prefab_recipe.cmake")
+endif()
+
 # ---- Main Executable ---------------------------------------------------------
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(BENCH_CORE "${CMAKE_BINARY_DIR}/generated/terrain_bench_core.inl")
@@ -122,21 +157,22 @@ target_compile_options(terrain_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-rel
 set_target_properties(terrain_gpu PROPERTIES CUDA_ARCHITECTURES "89" CUDA_RUNTIME_LIBRARY Shared)
 
 add_executable(MineCraftSDF
+    src/trees/forest_renderer.cpp
+    src/trees/tree_prefab_preview.cpp
     src/main.cpp
-    src/world.cpp
     src/terrain_mesh.cpp
     src/sdf_world.cpp
     src/sdf_editor.cpp
     src/sdf_scenes.cpp
     src/renderer.cpp
     src/sprites.cpp
-    ${TREE_SOURCES}
 )
 set_target_properties(MineCraftSDF PROPERTIES OUTPUT_NAME minecraft_sdf)
-add_dependencies(MineCraftSDF shaders)
+add_dependencies(MineCraftSDF shaders tree_prefab_library)
+target_compile_definitions(MineCraftSDF PRIVATE TREE_PREFAB_DIR="${TREE_PREFAB_DIR}")
 target_include_directories(MineCraftSDF PRIVATE "${SHADER_OUT_DIR}" third_party src)
 target_compile_definitions(MineCraftSDF PRIVATE ASSET_DIR="${CMAKE_SOURCE_DIR}/assets" _CRT_SECURE_NO_WARNINGS NOMINMAX)
-target_link_libraries(MineCraftSDF PRIVATE terrain_gpu sdf_engine sdf_ui Vulkan::Vulkan glfw)
+target_link_libraries(MineCraftSDF PRIVATE tree_prefab terrain_gpu sdf_engine sdf_ui Vulkan::Vulkan glfw)
 if(WIN32)
     target_compile_definitions(MineCraftSDF PRIVATE VK_USE_PLATFORM_WIN32_KHR)
 endif()
@@ -149,16 +185,18 @@ endif()
 # ---- Automated Unit & GPU Integration Tests ----------------------------------
 option(BUILD_TERRAIN_BENCHMARKS "Build production-derived CPU/CUDA terrain benchmarks" OFF)
 if(BUILD_TERRAIN_BENCHMARKS)
-    add_executable(RuntimeTerrainBench benchmarks/runtime_terrain_bench.cpp src/world.cpp src/terrain_mesh.cpp src/sdf_world.cpp src/sdf_scenes.cpp src/renderer.cpp src/sprites.cpp ${TREE_SOURCES})
-    add_dependencies(RuntimeTerrainBench shaders)
+    add_executable(RuntimeTerrainBench benchmarks/runtime_terrain_bench.cpp src/terrain_mesh.cpp src/sdf_world.cpp src/sdf_scenes.cpp src/renderer.cpp src/sprites.cpp)
+    add_dependencies(RuntimeTerrainBench shaders tree_prefab_library)
     target_include_directories(RuntimeTerrainBench PRIVATE "${SHADER_OUT_DIR}" third_party src)
     target_compile_definitions(RuntimeTerrainBench PRIVATE ASSET_DIR="${CMAKE_SOURCE_DIR}/assets" NOMINMAX _CRT_SECURE_NO_WARNINGS)
     if(WIN32)
         target_compile_definitions(RuntimeTerrainBench PRIVATE VK_USE_PLATFORM_WIN32_KHR)
     endif()
-    target_link_libraries(RuntimeTerrainBench PRIVATE terrain_gpu sdf_engine sdf_ui Vulkan::Vulkan glfw)
+    target_link_libraries(RuntimeTerrainBench PRIVATE terrain_gpu tree_prefab sdf_engine sdf_ui Vulkan::Vulkan glfw)
     if(BUILD_TESTING)
         add_test(NAME SourceGenerationParity COMMAND RuntimeTerrainBench --check-source-jobs)
+        add_test(NAME PrefabForestPlacementAndEdits COMMAND RuntimeTerrainBench --check-prefab-forest "${TREE_PREFAB_DIR}")
+        set_tests_properties(PrefabForestPlacementAndEdits PROPERTIES PASS_REGULAR_EXPRESSION "PASS cross-chunk prefab mining")
         add_test(NAME ResidentTerrainParity COMMAND RuntimeTerrainBench gpu64 showcase 2 --validate)
         add_test(NAME ResidentTerrainNegativeCoordinates COMMAND RuntimeTerrainBench gpu64 mountain 2 --validate)
         add_test(NAME ResidentTerrainMountainMining COMMAND RuntimeTerrainBench gpu64 mining 2 --validate)

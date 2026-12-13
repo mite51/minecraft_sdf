@@ -70,6 +70,7 @@ struct Chunk {
     bool dirty = true;                      // needs (re)meshing
     bool urgent = false;                    // edited by the player: remesh this frame
     std::vector<TreeKey> treeKeys;          // generated trees that reach into this chunk (for the bark mesher)
+    std::vector<TreeKey> prefabTrees;       // references to whole instances, including roots in other chunks
     Mesh* mesh = nullptr;
     bool pendingTreeMesh = false; // base terrain is ready before its tree mesh
     bool terrainResident = false; // represented by a shared 64-block GPU mesh

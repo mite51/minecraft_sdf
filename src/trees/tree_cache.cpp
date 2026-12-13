@@ -1,4 +1,5 @@
 #include "tree_cache.h"
+#include "forest_library.h"
 
 #include <algorithm>
 #include <vector>
@@ -34,7 +35,20 @@ const TreeSkeleton& TreeCache::get(const TreeKey& key) {
     if (entries_.size() >= capacity_) evict();
     ++builds_;
     Entry& e = entries_[key];
-    if (useCanopyPrototypes && key.canopyPrototypeSpecies()) {
+    if (prefabs) {
+        const auto& local = (*prefabs)[TreePrefabs::slot(key)].skeleton;
+        e.tree = local;
+        const auto box = TreePrefabs::bounds(key, local);
+        e.tree.boundsMin = box.lo;
+        e.tree.boundsMax = box.hi;
+        e.tree.root = TreePrefabs::placedPoint(key, local.root);
+        for (auto& n : e.tree.nodes)
+            n.p = TreePrefabs::placedPoint(key, n.p);
+        for (auto& c : e.tree.clumps) {
+            c.center = TreePrefabs::placedPoint(key, c.center);
+            if (TreePrefabs::turns(key) & 1) std::swap(c.radii.x, c.radii.z);
+        }
+    } else if (useCanopyPrototypes && key.canopyPrototypeSpecies()) {
         e.tree = prototype(key);
         Vec3 offset = key.rootPosition();
         e.tree.root += offset;
@@ -47,6 +61,15 @@ const TreeSkeleton& TreeCache::get(const TreeKey& key) {
     }
     e.lastUse = clock_;
     return e.tree;
+}
+
+const TreeSkeleton& TreeCache::placementShape(const TreeKey& key) {
+    return prefabs ? (*prefabs)[TreePrefabs::slot(key)].skeleton : get(key);
+}
+
+void TreeCache::insert(const TreeKey& key, TreeSkeleton tree) {
+    if (entries_.size() >= capacity_) evict();
+    entries_.insert_or_assign(key, Entry{std::move(tree), ++clock_});
 }
 
 // Drop the least recently used quarter in one pass, so eviction cost is

@@ -8,6 +8,7 @@
 
 #include "noise.h"
 #include "trees/tree_placement.h"
+#include "trees/forest_library.h"
 #include "trees/tree_voxelize.h"
 
 // ---------------------------------------------------------------- terrain --
@@ -72,6 +73,20 @@ Chunk *World::generate(int cx, int cz) {
         placeTrees(x0 - TREE_REACH, z0 - TREE_REACH, x0 + CHUNK_SIZE + TREE_REACH, z0 + CHUNK_SIZE + TREE_REACH,
                    settings.allowRaise, trees, placed);
         for (const PlacedTree& p : placed) {
+            if (trees.prefabs) {
+                const auto& bake = (*trees.prefabs)[TreePrefabs::slot(p.key)];
+                auto box = TreePrefabs::bounds(p.key, bake.skeleton);
+                if (box.hi.x < x0 || box.lo.x >= x0 + 16 || box.hi.z < z0 || box.lo.z >= z0 + 16) continue;
+                c.prefabTrees.push_back(p.key);
+                for (auto cell : bake.cells) {
+                    auto pos = TreePrefabs::placedCell(p.key.x, p.key.y, p.key.z, TreePrefabs::turns(p.key), cell);
+                    int x = pos.x - x0, y = pos.y, z = pos.z - z0;
+                    if (unsigned(x) >= 16 || unsigned(z) >= 16 || unsigned(y) >= CHUNK_HEIGHT) continue;
+                    auto base = c.get(x, y, z);
+                    if (base == AIR || (base == TREE_LEAF && cell.material == TREE_WOOD)) c.set(x, y, z, cell.material);
+                }
+                continue;
+            }
             const TreeSkeleton& t = trees.get(p.key);
             if (t.boundsMax.x < (float)x0 || t.boundsMin.x >= (float)(x0 + CHUNK_SIZE) ||
                 t.boundsMax.z < (float)z0 || t.boundsMin.z >= (float)(z0 + CHUNK_SIZE))

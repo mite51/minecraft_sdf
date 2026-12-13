@@ -1,6 +1,7 @@
 #include "source_jobs.h"
 #include "source_columns.h"
 #include "trees/tree_placement.h"
+#include "trees/forest_library.h"
 #include "trees/tree_raster.h"
 #include <cuda_runtime.h>
 #include <cstring>
@@ -17,6 +18,10 @@ void check(cudaError_t result) {
 struct Job {
     int cx, cz;
     int branchStart, branchEnd, clumpStart, clumpEnd;
+    int instanceStart, instanceEnd;
+};
+struct Stamp {
+    int x, y, z, turns, first, count;
 };
 struct Branch { TreeNode a, b; };
 struct Canopy { TreeClump clump; float noise; };
@@ -33,6 +38,7 @@ struct Output {
 static_assert(CHUNK_SIZE == 16 && CORNERS == 17);
 
 __global__ void generate(const Job* jobs, const Branch* branches, const Canopy* clumps,
+                         const Stamp* instances,const TreePrefabs::Cell* atlas,
                          bool allowRaise, bool legacy, Output* chunks) {
     const Job job = jobs[blockIdx.x];
     Output& out = chunks[blockIdx.x];
@@ -52,6 +58,14 @@ __global__ void generate(const Job* jobs, const Branch* branches, const Canopy* 
         TreeRaster::rasterBranch(branches[n].a, branches[n].b, box, mark);
     for (int n = job.clumpStart + lane; n < job.clumpEnd; n += blockDim.x)
         TreeRaster::rasterClump(clumps[n].clump, clumps[n].noise, box, mark);
+    for (int n = job.instanceStart; n < job.instanceEnd; ++n) {
+        const Stamp s = instances[n];
+        for (int i = lane; i < s.count; i += blockDim.x) {
+            auto c = atlas[s.first + i];
+            auto p = TreePrefabs::placedCell(s.x, s.y, s.z, s.turns, c);
+            if (box.contains(p.x, p.y, p.z)) mark(p.x, p.y, p.z, c.material == TREE_WOOD);
+        }
+    }
     __syncthreads();
     const int x = lane % 16, z = lane / 16, i = z * 17 + x;
     const float heights[] = {out.heights[i], out.heights[i+1], out.heights[i+17], out.heights[i+18]};
@@ -109,6 +123,12 @@ struct SourceJobs::Impl {
     Transfer<Job> jobs;
     Transfer<Branch> branches;
     Transfer<Canopy> clumps;
+    Transfer<TreePrefabs::Cell> atlas;
+    Transfer<Stamp> stamps;
+    std::vector<Stamp> placements;
+    std::array<int,TreePrefabs::slotCount> firstCell{};
+    const TreePrefabs::Library* library=nullptr;
+    bool prefabBatch=false;
     Transfer<Output> outputs;
     std::vector<std::vector<TreeKey>> keys;
     std::vector<Job> descriptors;
@@ -127,6 +147,18 @@ void SourceJobs::submit(World& world, const std::vector<Coord>& missing) {
     if (busy() || missing.empty() || missing.size() > capacity)
         throw std::logic_error("Invalid source generation batch");
     auto& p = *impl;
+    p.placements.clear();
+    p.prefabBatch = world.trees.prefabs != nullptr;
+    if (p.prefabBatch && p.library != world.trees.prefabs) {
+        std::vector<TreePrefabs::Cell> cells;
+        for (int slot = 0; slot < TreePrefabs::slotCount; ++slot) {
+            p.firstCell[slot] = int(cells.size());
+            auto& bake = (*world.trees.prefabs)[slot];
+            cells.insert(cells.end(), bake.cells.begin(), bake.cells.end());
+        }
+        p.atlas.upload(cells, p.stream);
+        p.library = world.trees.prefabs;
+    }
     p.keys.clear(); p.descriptors.clear(); p.limbs.clear(); p.leaves.clear();
     int x0 = missing.front().first * 16, x1 = x0 + 16;
     int z0 = missing.front().second * 16, z1 = z0 + 16;
@@ -140,11 +172,22 @@ void SourceJobs::submit(World& world, const std::vector<Coord>& missing) {
     for (auto [cx, cz] : missing) {
         const int x = cx * 16, z = cz * 16;
         Job job{cx, cz, int(p.limbs.size()), 0, int(p.leaves.size()), 0};
+        job.instanceStart=int(p.placements.size());
         auto& keys = p.keys.emplace_back();
         for (const auto& placement : placed) {
             const auto& key = placement.key;
             if (key.x < x-TREE_REACH || key.x >= x+16+TREE_REACH ||
                 key.z < z-TREE_REACH || key.z >= z+16+TREE_REACH) continue;
+            if (p.prefabBatch) {
+                int slot = TreePrefabs::slot(key);
+                const auto& bake = (*p.library)[slot];
+                auto box = TreePrefabs::bounds(key, bake.skeleton);
+                if (box.hi.x < x || box.lo.x >= x + 16 || box.hi.z < z || box.lo.z >= z + 16) continue;
+                keys.push_back(key);
+                p.placements.push_back(
+                    {key.x, key.y, key.z, TreePrefabs::turns(key), p.firstCell[slot], int(bake.cells.size())});
+                continue;
+            }
             const auto& tree = world.trees.get(key);
             if (tree.boundsMax.x < x || tree.boundsMin.x >= x+16 ||
                 tree.boundsMax.z < z || tree.boundsMin.z >= z+16) continue;
@@ -158,14 +201,16 @@ void SourceJobs::submit(World& world, const std::vector<Coord>& missing) {
                 p.leaves.push_back({clump, treeSpecies(key.species).clumpNoise});
         }
         job.branchEnd = int(p.limbs.size()); job.clumpEnd = int(p.leaves.size());
+        job.instanceEnd=int(p.placements.size());
         p.descriptors.push_back(job);
     }
     p.outputs.reserve(missing.size());
     p.jobs.upload(p.descriptors, p.stream);
     p.branches.upload(p.limbs, p.stream);
     p.clumps.upload(p.leaves, p.stream);
+    p.stamps.upload(p.placements,p.stream);
     generate<<<unsigned(missing.size()),256,0,p.stream>>>(p.jobs.device, p.branches.device, p.clumps.device,
-        world.settings.allowRaise, world.settings.legacyTrees, p.outputs.device);
+        p.stamps.device,p.atlas.device,world.settings.allowRaise, world.settings.legacyTrees, p.outputs.device);
     check(cudaGetLastError());
     check(cudaMemcpyAsync(p.outputs.host, p.outputs.device, missing.size() * sizeof(Output), cudaMemcpyDeviceToHost, p.stream));
     p.pending = missing.size();
@@ -186,7 +231,7 @@ bool SourceJobs::poll(std::vector<std::unique_ptr<Chunk>>& completed) {
         std::memcpy(c->mountain, out.steep, sizeof(c->mountain));
         std::memcpy(c->finish, out.finish, sizeof(c->finish));
         std::memcpy(c->shapedY, out.top, sizeof(c->shapedY));
-        c->treeKeys = std::move(p.keys[i]);
+        (p.prefabBatch ? c->prefabTrees : c->treeKeys) = std::move(p.keys[i]);
         completed.push_back(std::move(c));
     }
     p.pending = 0;

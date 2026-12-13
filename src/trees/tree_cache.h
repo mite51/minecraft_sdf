@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "tree_skeleton.h"
+namespace TreePrefabs { struct Library; }
 
 struct TreeKey {
     uint8_t species = 0;
@@ -30,9 +31,12 @@ public:
     // The skeleton for `key`, built on first use. The reference stays valid
     // until the next get() call that has to build a new tree.
     const TreeSkeleton& get(const TreeKey& key);
+    void insert(const TreeKey& key,TreeSkeleton tree);
 
     // Opt-in prototype world, fixed at startup so saved voxel edits retain their original layout.
     bool useCanopyPrototypes = false;
+    const TreePrefabs::Library* prefabs = nullptr;
+    const TreeSkeleton& placementShape(const TreeKey& key);
     const TreeSkeleton& prototype(const TreeKey& key);
     size_t size() const { return entries_.size(); }
     size_t builds() const { return builds_; }
